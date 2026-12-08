@@ -5,6 +5,7 @@ import { useParams, useRouter } from "next/navigation"
 import { useForm } from "react-hook-form"
 import { zodResolver } from "@hookform/resolvers/zod"
 import { z } from "zod"
+import * as xlsx from "xlsx"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
@@ -148,6 +149,8 @@ export default function ShipmentDetailPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFileUbicacion, setSelectedFileUbicacion] = useState<File | null>(null);
   const fileInputUbicacionRef = useRef<HTMLInputElement>(null);
+  const excelInputRef = useRef<HTMLInputElement>(null);
+  const [isUpdatingExcel, setIsUpdatingExcel] = useState(false);
   const [photoType, setPhotoType] = useState<'comprobante' | 'ubicacion'>('comprobante');
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [selectedImage, setSelectedImage] = useState('');
@@ -1037,6 +1040,279 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
   const formatDate = (ds: string) => new Date(`${ds}T00:00:00Z`).toLocaleDateString('es-ES', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' });
   const handleGeneratePdf = () => shipment && setPdfData(generateShipmentPDF(shipment, invoices, routes.find(r => r.id_ruta === shipment.id_ruta) || { ruta_desc: 'N/A' }, users.find(u => u.id_user === shipment.id_motorista) || { name: 'N/A' }, users.find(u => u.id_user === shipment.id_auxiliar) || { name: 'N/A' }));
 
+  /**
+   * Reemplaza las facturas del despacho a partir de un Excel con el mismo formato
+   * que la importación de Facturación (1 sola hoja). Mantiene la ruta y la fecha
+   * del despacho; reemplaza facturacion y facturacion_x_despacho.
+   */
+  const handleUpdateFromExcel = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    if (!shipment) return;
+
+    try {
+      setIsUpdatingExcel(true);
+      const data = new Uint8Array(await file.arrayBuffer());
+      const workbook = xlsx.read(data, { type: 'array', cellDates: true });
+      const sheetName = workbook.SheetNames[0];
+      if (!sheetName) throw new Error('El archivo no contiene hojas.');
+      const worksheet = workbook.Sheets[sheetName];
+      const json: any[][] = xlsx.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+
+      if (json.length < 4) throw new Error('El formato del Excel no es válido (faltan filas de encabezado/datos).');
+
+      const routeName = String(json[0]?.[1] || '').trim();
+      const dispatchDateValue = json[0]?.[3];
+
+      // Validar ruta y fecha contra el despacho actual
+      const routeDesc = getRouteDescription(shipment.id_ruta).toLowerCase().trim();
+      if (routeName && routeName.toLowerCase().trim() !== routeDesc) {
+        const ok = window.confirm(
+          `La ruta del Excel ("${routeName}") no coincide con la ruta del despacho ("${getRouteDescription(shipment.id_ruta)}").\n\n` +
+          `Se mantendrá la ruta/fecha del despacho actual. ¿Desea continuar?`
+        );
+        if (!ok) return;
+      }
+
+      const dispatchDate = new Date(dispatchDateValue);
+      let excelFecha = '';
+      if (!isNaN(dispatchDate.getTime())) {
+        excelFecha = new Date(dispatchDate.getTime() - (dispatchDate.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
+      }
+      if (excelFecha && excelFecha !== shipment.fecha_despacho) {
+        const ok = window.confirm(
+          `La fecha del Excel (${excelFecha}) no coincide con la fecha del despacho (${shipment.fecha_despacho}).\n\n` +
+          `Se mantendrá la fecha del despacho actual. ¿Desea continuar?`
+        );
+        if (!ok) return;
+      }
+
+      // Detectar fila de encabezados (normalmente fila 3 / índice 2, como la plantilla)
+      const findCol = (row: string[], aliases: string[]) => {
+        for (const a of aliases) { const i = row.indexOf(a); if (i !== -1) return i; }
+        return -1;
+      };
+      const headerAliases: Record<string, string[]> = {
+        id_factura: ['invoice number'],
+        fecha: ['transaction id', 'transaction date', 'fecha'],
+        customer_name_excel: ['customer name'],
+        tax_id_number: ['tax id number'],
+        subtotal: ['subtotal'],
+        total_sale: ['total sales tax'],
+        grand_total: ['grand total'],
+        payment: ['payment total'],
+        net_to_pay: ['net to pay'],
+        term_description_excel: ['terms description', 'term description'],
+        reference_number: ['your reference'],
+        code_customer: ['code'],
+      };
+
+      let headerRowIndex = 2;
+      let headerRow: string[] = (json[2] as string[] || []).map(h => String(h || '').toLowerCase().trim());
+      // Si la fila esperada no parece encabezado, buscar la fila que contenga "code" e "invoice number"
+      if (findCol(headerRow, headerAliases.code_customer) === -1 || findCol(headerRow, headerAliases.id_factura) === -1) {
+        const detected = json.findIndex((row) => {
+          const r = (row as string[] || []).map(h => String(h || '').toLowerCase().trim());
+          return findCol(r, headerAliases.code_customer) !== -1 && findCol(r, headerAliases.id_factura) !== -1;
+        });
+        if (detected >= 0) { headerRowIndex = detected; headerRow = (json[detected] as string[]).map(h => String(h || '').toLowerCase().trim()); }
+      }
+
+      const dataRows = json.slice(headerRowIndex + 1);
+      const colIndices = Object.fromEntries(
+        Object.entries(headerAliases).map(([key, aliases]) => [key, findCol(headerRow, aliases)])
+      ) as Record<keyof typeof headerAliases, number>;
+
+      const missing = Object.entries(colIndices)
+        .filter(([, v]) => v === -1)
+        .map(([k]) => `${k} (esperado: ${(headerAliases as any)[k][0]})`);
+      if (missing.length > 0) {
+        throw new Error(`Faltan columnas en el encabezado: ${missing.join(', ')}. Verifique que use la misma plantilla de Facturación.`);
+      }
+
+      const validRows = dataRows.filter(row => row && row[colIndices.id_factura] && String(row[colIndices.id_factura]).trim() !== '' && String(row[colIndices.code_customer] || '').trim() !== '');
+      if (validRows.length === 0) throw new Error('No se encontraron filas de facturas válidas en el Excel.');
+
+      // Cargar datos maestros para upsert de clientes (igual que la importación)
+      const [{ data: ptData }, { data: taxesData }] = await Promise.all([
+        supabase.from('terminos_pago').select('id_term, term_desc'),
+        supabase.from('tipo_impuesto').select('id_impuesto, impt_desc'),
+      ]);
+      const paymentTermMap = new Map((ptData || []).map(pt => [pt.term_desc.toLowerCase(), pt.id_term]));
+      const cfTax = (taxesData || []).find(t => t.impt_desc.toLowerCase().includes('crédito') || t.impt_desc.toLowerCase().includes('credito'));
+      const cfinalTax = (taxesData || []).find(t => t.impt_desc.toLowerCase().includes('consumidor'));
+      const defaultTaxId = cfinalTax?.id_impuesto || (taxesData || [])[0]?.id_impuesto || 1;
+      const creditoTaxId = cfTax?.id_impuesto || defaultTaxId;
+
+      const getNumericValue = (value: any): number => {
+        const strValue = String(value).toUpperCase();
+        if (strValue === 'N/A' || strValue.trim() === '' || strValue === 'DELETED') return 0;
+        const num = parseFloat(String(value));
+        return isNaN(num) ? 0 : num;
+      };
+      const getDate = (dateValue: any) => {
+        if (!dateValue) return shipment.fecha_despacho;
+        const d = new Date(dateValue);
+        return isNaN(d.getTime()) ? shipment.fecha_despacho : new Date(d.getTime() - (d.getTimezoneOffset() * 60000)).toISOString().split('T')[0];
+      };
+
+      const customersToUpsert = new Map<string, any>();
+      const invoicesToCreate: any[] = [];
+      for (const row of validRows) {
+        const code_customer = String(row[colIndices.code_customer]).trim();
+        const name = String(row[colIndices.customer_name_excel]).trim();
+        const termDesc = String(row[colIndices.term_description_excel] || '').toLowerCase().trim();
+        const taxIdVal = String(row[colIndices.tax_id_number] || '').trim();
+
+        if (!customersToUpsert.has(code_customer)) {
+          const id_term = paymentTermMap.get(termDesc) || (ptData || [])[0]?.id_term || 1;
+          const id_impuesto = (taxIdVal && taxIdVal !== '0' && taxIdVal.toUpperCase() !== 'N/A') ? creditoTaxId : defaultTaxId;
+          const rutaNum = parseInt(String(shipment.id_ruta).replace(/\D/g, ''), 10) || 0;
+          customersToUpsert.set(code_customer, { code_customer, customer_name: name, id_term, id_impuesto, ruta: rutaNum });
+        }
+
+        invoicesToCreate.push({
+          id_factura: String(row[colIndices.id_factura]).trim(),
+          reference_number: String(row[colIndices.reference_number]),
+          fecha: getDate(row[colIndices.fecha]),
+          fecha_import: new Date().toISOString(),
+          customer_name: name,
+          tax_id_number: (taxIdVal.toUpperCase() === 'N/A' || taxIdVal === '') ? '0' : taxIdVal,
+          subtotal: getNumericValue(row[colIndices.subtotal]),
+          total_sale: getNumericValue(row[colIndices.total_sale]),
+          grand_total: getNumericValue(row[colIndices.grand_total]),
+          payment: getNumericValue(row[colIndices.payment]),
+          net_to_pay: getNumericValue(row[colIndices.net_to_pay]),
+          ruta: String(shipment.id_ruta),
+          term_description: String(row[colIndices.term_description_excel] || '').trim(),
+          code_customer,
+          state: false,
+        });
+      }
+
+      // Deduplicar por id_factura (igual que importación)
+      const uniqueInvoicesMap = new Map<string, any>();
+      for (const inv of invoicesToCreate) uniqueInvoicesMap.set(String(inv.id_factura), inv);
+      const uniqueInvoices = Array.from(uniqueInvoicesMap.values());
+
+      // Facturas bloqueadas: ya entregadas o con comprobante. No se eliminan ni se vuelven a agregar.
+      const lockedInvoices = invoices.filter(i => i.state === true || !!(i.comprobante && String(i.comprobante).trim() !== ''));
+      const lockedIds = new Set(lockedInvoices.map(i => String(i.id_factura)));
+      const unlockedInvoices = invoices.filter(i => !lockedIds.has(String(i.id_factura)));
+
+      // Del Excel solo se toman las que no estén ya en el despacho como bloqueadas.
+      const invoicesToApply = uniqueInvoices.filter(inv => !lockedIds.has(String(inv.id_factura)));
+      const skippedLocked = uniqueInvoices.length - invoicesToApply.length;
+
+      const confirmMsg =
+        `Esto actualizará las facturas del despacho #${shipment.id_despacho}.\n\n` +
+        `• Actuales: ${invoices.length} (${lockedInvoices.length} entregadas/con comprobante: se conservarán)\n` +
+        `• En Excel: ${uniqueInvoices.length}` + (skippedLocked > 0 ? ` (${skippedLocked} ya existen entregadas/con comprobante y se omitirán)` : '') + `\n` +
+        `• A reemplazar (no entregadas): ${unlockedInvoices.length}\n` +
+        `• A agregar/actualizar: ${invoicesToApply.length}\n\n` +
+        `Las facturas entregadas o con comprobante NO se eliminarán ni se modificarán. ` +
+        `Las no entregadas se reemplazarán por las del Excel.\n\n¿Continuar?`;
+      if (!window.confirm(confirmMsg)) return;
+
+      // 1) Upsert clientes (solo de las facturas que sí se aplicarán)
+      if (invoicesToApply.length > 0 && customersToUpsert.size > 0) {
+        const codesToApply = new Set(invoicesToApply.map(i => String(i.code_customer)));
+        const customersForApply = Array.from(customersToUpsert.values()).filter(c => codesToApply.has(String(c.code_customer)));
+        if (customersForApply.length > 0) {
+          const { error: customerErr } = await supabase
+            .from('customer')
+            .upsert(customersForApply, { onConflict: 'code_customer' });
+          if (customerErr) throw new Error('No se pudieron actualizar clientes: ' + customerErr.message);
+        }
+      }
+
+      // 2) Upsert facturas nuevas (solo las no bloqueadas)
+      let upsertedInvoices: any[] = [];
+      if (invoicesToApply.length > 0) {
+        const { data, error: upsertErr } = await supabase
+          .from('facturacion')
+          .upsert(invoicesToApply, { onConflict: 'id_factura' })
+          .select('id_factura, net_to_pay');
+        if (upsertErr) throw new Error('No se pudieron guardar las facturas: ' + upsertErr.message);
+        upsertedInvoices = data || [];
+      }
+
+      const newIds = new Set(upsertedInvoices.map(i => String(i.id_factura)));
+      const unlockedIds = unlockedInvoices.map(i => String(i.id_factura));
+
+      // 3) Borrar solo asociaciones NO bloqueadas del despacho
+      if (unlockedInvoices.length > 0) {
+        const unlockedAssocIds = unlockedInvoices.map(i => i.id_fac_desp);
+        const { error: delAssocErr } = await supabase
+          .from('facturacion_x_despacho')
+          .delete()
+          .in('id_fac_desp', unlockedAssocIds);
+        if (delAssocErr) throw new Error('No se pudieron eliminar las facturas no entregadas del despacho: ' + delAssocErr.message);
+      }
+
+      // 4) Borrar facturas antiguas desbloqueadas que ya no están referenciadas por ningún despacho
+      const oldIdsToMaybeDelete = unlockedIds.filter(idOld => !newIds.has(idOld));
+      if (oldIdsToMaybeDelete.length > 0) {
+        const { data: stillReferenced } = await supabase
+          .from('facturacion_x_despacho')
+          .select('id_factura')
+          .in('id_factura', oldIdsToMaybeDelete);
+        const referencedSet = new Set((stillReferenced || []).map(r => String(r.id_factura)));
+        const safeToDelete = oldIdsToMaybeDelete.filter(idOld => !referencedSet.has(idOld));
+        if (safeToDelete.length > 0) {
+          await supabase.from('facturacion').delete().in('id_factura', safeToDelete);
+          // si falla, no es crítico: quedan huérfanas pero no rompen el despacho
+        }
+      }
+
+      // 5) Insertar nuevas asociaciones (solo las del Excel que no estaban bloqueadas)
+      const associations = upsertedInvoices.map(inv => ({
+        id_despacho: Number(shipment.id_despacho),
+        id_factura: inv.id_factura,
+        monto: 0,
+        state: false,
+        forma_pago: 'Efectivo' as const,
+      }));
+      if (associations.length > 0) {
+        const { error: insAssocErr } = await supabase.from('facturacion_x_despacho').insert(associations);
+        if (insAssocErr) throw new Error('Facturas guardadas pero no se pudieron asociar al despacho: ' + insAssocErr.message);
+      }
+
+      // 6) Actualizar totales del despacho (conservadas bloqueadas + nuevas)
+      const termById = new Map(invoicesToApply.map(i => [String(i.id_factura), String(i.term_description || '').toLowerCase()]));
+      let total_contado = 0;
+      let total_credito = 0;
+      // Aporte de las facturas bloqueadas que se conservaron
+      for (const inv of lockedInvoices) {
+        const val = Number(inv.net_to_pay) || 0;
+        const term = String((inv as any).term_description || '').toLowerCase();
+        // si no tenemos term_description en la fila, inferimos por tax_type
+        const isContado = term ? term.includes('contado') : inv.tax_type === 'Consumidor Final';
+        if (isContado) total_contado += val; else total_credito += val;
+      }
+      // Aporte de las nuevas
+      for (const inv of upsertedInvoices) {
+        const val = Number(inv.net_to_pay) || 0;
+        const term = termById.get(String(inv.id_factura)) || '';
+        if (term.includes('contado')) total_contado += val; else total_credito += val;
+      }
+      const total_general = total_contado + total_credito;
+      await supabase.from('despacho').update({ total_general, total_contado, total_credito }).eq('id_despacho', shipment.id_despacho);
+
+      toast({
+        title: 'Facturas actualizadas',
+        description: `Conservadas: ${lockedInvoices.length} entregadas/con comprobante. Reemplazadas: ${unlockedInvoices.length}. Agregadas/actualizadas desde Excel: ${invoicesToApply.length}.`,
+      });
+      await fetchData();
+    } catch (err: any) {
+      console.error('Error actualizando facturas desde Excel:', err);
+      toast({ title: 'Error al actualizar facturas', description: err.message || 'No se pudo procesar el archivo.', variant: 'destructive' });
+    } finally {
+      setIsUpdatingExcel(false);
+      if (event.target) event.target.value = '';
+    }
+  };
+
   const sortedInvoices = useMemo(() => {
     const hasAnyManualOrder = invoices.some(inv => inv.orden_visita !== null);
     if (hasAnyManualOrder) {
@@ -1067,6 +1343,7 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
   const isAuxiliar = currentUserRole.includes('auxiliar');
   const isFacturacion = currentUserRole.includes('facturacion');
   const isAdmin = currentUserRole.includes('admin');
+  const isVerificador = currentUserRole.includes('verificador');
   const isGerenteAdmon = currentUserRole.includes('gerente.admon');
   // Orden manual de facturas dentro del despacho: ADMIN, Gerente Admon y Facturación.
   const canReorder = isAdmin || isGerenteAdmon || isFacturacion;
@@ -1128,7 +1405,22 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
         <CardHeader>
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
               <div><CardTitle>Facturas</CardTitle><CardDescription>{isAdmin ? "Gestión de facturas del despacho." : "Listado de facturas asociadas."}</CardDescription></div>
-              {isAdmin && <Button onClick={() => setIsAddInvoiceDialogOpen(true)}><PlusCircle className="mr-2 h-4 w-4" /> Agregar Factura</Button>}
+              {(isAdmin || isVerificador || isFacturacion) && (
+                <div className="flex flex-col sm:flex-row gap-2 w-full md:w-auto">
+                  <input
+                    ref={excelInputRef}
+                    type="file"
+                    accept=".xlsx,.xls"
+                    className="hidden"
+                    onChange={handleUpdateFromExcel}
+                  />
+                  <Button variant="outline" onClick={() => excelInputRef.current?.click()} disabled={isUpdatingExcel}>
+                    {isUpdatingExcel ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Upload className="mr-2 h-4 w-4" />}
+                    {isUpdatingExcel ? 'Actualizando...' : 'Actualizar desde Excel'}
+                  </Button>
+                  {isAdmin && <Button onClick={() => setIsAddInvoiceDialogOpen(true)}><PlusCircle className="mr-2 h-4 w-4" /> Agregar Factura</Button>}
+                </div>
+              )}
             </div>
             <div className="relative pt-4"><Search className="absolute left-2.5 top-6 h-4 w-4 text-muted-foreground" /><Input type="search" placeholder="Buscar..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="pl-8 w-full sm:w-[350px]" /></div>
         </CardHeader>
