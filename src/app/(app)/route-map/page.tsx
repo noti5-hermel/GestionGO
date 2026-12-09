@@ -125,7 +125,7 @@ export default function RouteMapPage() {
 
     const { data: facDespacho, error: facError } = await supabase
       .from('facturacion_x_despacho')
-      .select('id_fac_desp, id_factura, state, orden_visita')
+      .select('id_fac_desp, id_factura, state, orden_visita, id_geocerca')
       .eq('id_despacho', despachoId);
 
     if (facError) {
@@ -139,7 +139,7 @@ export default function RouteMapPage() {
     setDespachoInvoiceIds((facDespacho || []).map(f => f.id_fac_desp).filter((id): id is number => typeof id === 'number'));
     if (invoiceIds.length === 0) { setCustomers([]); setLoading(false); return; }
 
-    const invoiceStateMap = new Map((facDespacho || []).map(f => [f.id_factura, { id_fac_desp: f.id_fac_desp, state: f.state, orden_visita: f.orden_visita }]));
+    const invoiceStateMap = new Map((facDespacho || []).map((f: any) => [f.id_factura, { id_fac_desp: f.id_fac_desp, state: f.state, orden_visita: f.orden_visita, id_geocerca: f.id_geocerca ?? null }]));
 
     const { data: facturacionData, error: factError } = await supabase
       .from('facturacion')
@@ -151,16 +151,26 @@ export default function RouteMapPage() {
     const customerCodes = [...new Set((facturacionData || []).map(f => f.code_customer))] as string[];
 
     const geocercasMap = await fetchGeocercasByCustomers(supabase as any, customerCodes);
+    const geocercaById = new Map<number, any>();
+    geocercasMap.forEach((entry) => (entry.all || []).forEach((g: any) => geocercaById.set(g.id_geocerca, g)));
+    // Cargar geocercas asignadas que no estén en el set activo (p. ej. inactivas)
+    const assignedIds = Array.from(new Set((facDespacho || []).map((f: any) => f.id_geocerca).filter((v: any) => v != null)));
+    const missingIds = assignedIds.filter((id: any) => !geocercaById.has(Number(id)));
+    if (missingIds.length > 0) {
+      const { data: extra } = await supabase.from('geocerca').select('id_geocerca, code_customer, nombre_sucursal, foto_sucursal, numero_geocerca, geocerca, activa').in('id_geocerca', missingIds);
+      (extra || []).forEach((g: any) => geocercaById.set(g.id_geocerca, g));
+    }
 
     const enriched = (facturacionData || []).map(f => {
-      const details = invoiceStateMap.get(f.id_factura) || { id_fac_desp: undefined, state: false, orden_visita: null };
+      const details = invoiceStateMap.get(f.id_factura) || { id_fac_desp: undefined, state: false, orden_visita: null, id_geocerca: null };
       const geoEntry = geocercasMap.get(f.code_customer);
+      const assignedGeo = (details as any).id_geocerca ? geocercaById.get(Number((details as any).id_geocerca)) : null;
       return {
         code_customer: f.code_customer,
         customer_name: f.customer_name,
         reference_number: f.reference_number,
-        geocerca: pickPrimaryGeocerca(geoEntry),
-        foto_ubicacion: pickPrimaryFoto(geoEntry),
+        geocerca: assignedGeo?.geocerca ?? pickPrimaryGeocerca(geoEntry),
+        foto_ubicacion: assignedGeo?.foto_sucursal ?? pickPrimaryFoto(geoEntry),
         state: details.state === true,
         orden_visita: details.orden_visita,
         id_fac_desp: details.id_fac_desp,

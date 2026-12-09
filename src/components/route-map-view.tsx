@@ -19,6 +19,8 @@ import { cn } from '@/lib/utils';
 export type MapCustomer = {
   code_customer: string;
   customer_name: string;
+  nombre_sucursal?: string | null;
+  numero_geocerca?: number;
   geocerca: any;
   state?: boolean;
   reference_number?: string | number | null;
@@ -545,6 +547,7 @@ const RouteMapView: React.FC<RouteMapViewProps> = ({
               <Tooltip permanent direction="top" offset={[0, -14]}>
                 <div className="text-xs leading-snug">
                   <strong>{customer.customer_name}</strong><br />
+                  {customer.numero_geocerca != null && <><span>Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}{customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}</span><br /></>}
                   <span>Cód.: {customer.code_customer}{customer.reference_number ? ` — Fact.: ${String(customer.reference_number)}` : ''}</span>
                 </div>
               </Tooltip>
@@ -566,6 +569,7 @@ const RouteMapView: React.FC<RouteMapViewProps> = ({
                     </button>
                   )}
                   <strong>{customer.customer_name}</strong><br />
+                  {customer.numero_geocerca != null && <><span>Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}{customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}</span><br /></>}
                   <span>Código cliente: {customer.code_customer}</span><br />
                   <span>Factura: {String(customer.reference_number || customer.code_customer)}</span><br />
                   <span>Visita #{idx + 1}</span><br />

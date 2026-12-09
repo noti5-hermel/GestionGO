@@ -89,6 +89,7 @@ type Shipment = {
 export type ShipmentInvoice = {
   id_fac_desp: number
   id_factura: string
+  id_geocerca?: number | null
   code_customer: string
   comprobante: string
   forma_pago: "Efectivo" | "Tarjeta" | "Transferencia" | "Cheque" | "Quedan" | "Firma" | "Credito" | "Devolucion"
@@ -102,6 +103,8 @@ export type ShipmentInvoice = {
   net_to_pay: number
   geocerca?: any;
   foto_ubicacion?: string | null;
+  nombre_sucursal?: string | null;
+  numero_geocerca?: number | null;
 }
 
 type ShipmentInvoiceWithLocation = ShipmentInvoice & {
@@ -173,6 +176,7 @@ export default function ShipmentDetailPage() {
   const [isOptimizingRoute, setIsOptimizingRoute] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [isAddInvoiceDialogOpen, setIsAddInvoiceDialogOpen] = useState(false);
+  const [geocercasByCustomer, setGeocercasByCustomer] = useState<Record<string, any[]>>({});
 
   const form = useForm<ShipmentInvoiceEditValues>({
     resolver: zodResolver(shipmentInvoiceEditSchema),
@@ -247,12 +251,30 @@ export default function ShipmentDetailPage() {
                       toast({ title: "Error", description: "No se pudieron cargar los tipos de impuesto.", variant: "destructive" });
                   } else {
                       const taxMap = new Map((taxesData || []).map(t => [t.id_impuesto, t.impt_desc]))
+                      const geocercaById = new Map<number, any>();
+                      const geoByCustomer: Record<string, any[]> = {};
+                      geocercasMap.forEach((entry, code) => {
+                        geoByCustomer[code] = entry.all || [];
+                        (entry.all || []).forEach((g: any) => geocercaById.set(g.id_geocerca, g));
+                      });
+                      // Incluir geocercas asignadas aunque no estén activas/primarias en el set.
+                      const assignedIds = Array.from(new Set((shipmentInvoicesData || []).map((si: any) => si.id_geocerca).filter((v: any) => v != null)));
+                      const missingIds = assignedIds.filter((id: any) => !geocercaById.has(Number(id)));
+                      if (missingIds.length > 0) {
+                        const { data: extra } = await supabase.from('geocerca').select('id_geocerca, code_customer, nombre_sucursal, foto_sucursal, numero_geocerca, geocerca, activa').in('id_geocerca', missingIds);
+                        (extra || []).forEach((g: any) => geocercaById.set(g.id_geocerca, g));
+                      }
+                      setGeocercasByCustomer(geoByCustomer);
+
                       const customerMap = new Map((customersData || []).map(c => {
                         const geoEntry = geocercasMap.get(c.code_customer);
                         return [c.code_customer, {
                           tax: taxMap.get(c.id_impuesto),
                           geofence: pickPrimaryGeocerca(geoEntry),
                           foto_ubicacion: pickPrimaryFoto(geoEntry),
+                          primaryGeoId: geoEntry?.primary?.id_geocerca ?? null,
+                          primaryNombre: geoEntry?.primary?.nombre_sucursal ?? null,
+                          primaryNumero: geoEntry?.primary?.numero_geocerca ?? null,
                         }];
                       }));
 
@@ -266,6 +288,8 @@ export default function ShipmentDetailPage() {
                       const enrichedInvoices = shipmentInvoicesData.map(si => {
                         const invoiceInfo = invoiceInfoMap.get(si.id_factura);
                         const customerInfo = customerMap.get(invoiceInfo?.code_customer || '');
+                        const assignedGeo = si.id_geocerca ? geocercaById.get(Number(si.id_geocerca)) : null;
+                        const geo = assignedGeo || null;
                         const normalizedState: boolean = si.state === true;
                         return {
                           ...si,
@@ -275,8 +299,11 @@ export default function ShipmentDetailPage() {
                           customer_name: invoiceInfo?.customer_name,
                           net_to_pay: invoiceInfo?.net_to_pay ?? 0,
                           tax_type: customerInfo?.tax,
-                          geocerca: customerInfo?.geofence,
-                          foto_ubicacion: customerInfo?.foto_ubicacion,
+                          geocerca: geo?.geocerca ?? customerInfo?.geofence,
+                          foto_ubicacion: geo?.foto_sucursal ?? customerInfo?.foto_ubicacion,
+                          id_geocerca: si.id_geocerca ?? null,
+                          nombre_sucursal: geo?.nombre_sucursal ?? (si.id_geocerca ? null : (customerInfo?.primaryNombre ?? null)),
+                          numero_geocerca: geo?.numero_geocerca ?? (si.id_geocerca ? null : (customerInfo?.primaryNumero ?? null)),
                         }
                       });
                       setInvoices(enrichedInvoices);
@@ -536,9 +563,11 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
       const allOrdered = invoices.length > 0 && existingOrders.length === invoices.length;
       const nextOrdenVisita = allOrdered ? Math.max(...existingOrders) + 1 : null;
 
+      const autoGeoId = (geocercasByCustomer[values.code_customer] || [])[0]?.id_geocerca ?? null;
       const { error: assignError } = await supabase.from('facturacion_x_despacho').insert({
         id_despacho: parseInt(shipment.id_despacho, 10),
         id_factura: values.id_factura,
+        id_geocerca: autoGeoId,
         monto: 0,
         state: false,
         forma_pago: 'Efectivo',
@@ -909,6 +938,28 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
     return result;
   };
 
+  const handleChangeGeocerca = async (invoice: ShipmentInvoice, newId: string) => {
+    const id_geocerca = newId === '' ? null : Number(newId);
+    const { error } = await supabase.from('facturacion_x_despacho').update({ id_geocerca }).eq('id_fac_desp', invoice.id_fac_desp);
+    if (error) {
+      toast({ title: 'Error al cambiar sucursal', description: error.message, variant: 'destructive' });
+      return;
+    }
+    const options = geocercasByCustomer[invoice.code_customer] || [];
+    const selected = options.find((g: any) => g.id_geocerca === id_geocerca);
+    const primary = options[0] || null; // ya viene ordenada por numero_geocerca asc
+    const effective = selected || (id_geocerca === null ? primary : null);
+    setInvoices(prev => prev.map(inv => inv.id_fac_desp === invoice.id_fac_desp ? {
+      ...inv,
+      id_geocerca,
+      nombre_sucursal: effective?.nombre_sucursal ?? null,
+      numero_geocerca: effective?.numero_geocerca ?? null,
+      geocerca: effective?.geocerca ?? inv.geocerca,
+      foto_ubicacion: effective?.foto_sucursal ?? inv.foto_ubicacion,
+    } : inv));
+    toast({ title: 'Sucursal actualizada' });
+  };
+
   /**
    * Abre la ubicación de una factura en Waze (una parada a la vez).
    * Usa el centroide de la geocerca, el mismo criterio que el resto de la app.
@@ -1277,9 +1328,24 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
       }
 
       // 5) Insertar nuevas asociaciones (solo las del Excel que no estaban bloqueadas)
+      const codesForGeo = Array.from(new Set(invoicesToApply.map(i => String(i.code_customer || '').trim()).filter(Boolean)));
+      const primaryGeoByCustomer = new Map<string, number>();
+      if (codesForGeo.length > 0) {
+        const { data: geoRows } = await supabase
+          .from('geocerca')
+          .select('id_geocerca, code_customer, numero_geocerca')
+          .in('code_customer', codesForGeo)
+          .eq('activa', true)
+          .order('numero_geocerca', { ascending: true });
+        for (const g of (geoRows || []) as any[]) {
+          if (!primaryGeoByCustomer.has(g.code_customer)) primaryGeoByCustomer.set(g.code_customer, g.id_geocerca);
+        }
+      }
+      const invoiceCodeMap = new Map(invoicesToApply.map(i => [String(i.id_factura), String(i.code_customer || '').trim()]));
       const associations = upsertedInvoices.map(inv => ({
         id_despacho: Number(shipment.id_despacho),
         id_factura: inv.id_factura,
+        id_geocerca: primaryGeoByCustomer.get(invoiceCodeMap.get(String(inv.id_factura)) || '') ?? null,
         monto: 0,
         state: false,
         forma_pago: 'Efectivo' as const,
@@ -1442,7 +1508,7 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
                   <TableHeader>
                       <TableRow>
                           {canReorder && <TableHead className="w-20">Orden</TableHead>}
-                          <TableHead>Factura</TableHead><TableHead>Cliente</TableHead><TableHead>Geocerca</TableHead><TableHead>Foto Sucursal</TableHead><TableHead>Foto</TableHead><TableHead>Entrega</TableHead><TableHead>Total</TableHead><TableHead>Pago</TableHead><TableHead>Monto</TableHead><TableHead>Estado</TableHead><TableHead className="text-right">Acciones</TableHead>
+                          <TableHead>Factura</TableHead><TableHead>Cliente</TableHead><TableHead>Sucursal</TableHead><TableHead>Foto Sucursal</TableHead><TableHead>Foto</TableHead><TableHead>Entrega</TableHead><TableHead>Total</TableHead><TableHead>Pago</TableHead><TableHead>Monto</TableHead><TableHead>Estado</TableHead><TableHead className="text-right">Acciones</TableHead>
                       </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -1454,7 +1520,34 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
                               {canReorder && <TableCell><div className="flex items-center gap-1"><Button ref={handle.setActivatorNodeRef} variant="ghost" size="icon" className="h-6 w-6 cursor-grab touch-none text-muted-foreground" title="Arrastrar para reordenar" {...handle.attributes} {...handle.listeners}><GripVertical className="h-4 w-4" /></Button><Button variant="ghost" size="icon" className="h-6 w-6" disabled={idx === 0} onClick={() => handleReorder(inv.id_fac_desp, 'up')}><ArrowUp /></Button><Button variant="ghost" size="icon" className="h-6 w-6" disabled={idx === filteredAndSortedInvoices.length - 1} onClick={() => handleReorder(inv.id_fac_desp, 'down')}><ArrowDown /></Button></div></TableCell>}
                               <TableCell className="font-medium">{String(inv.reference_number || inv.id_factura)}</TableCell>
                               <TableCell>{inv.customer_name}<br/><span className="text-xs text-muted-foreground">{inv.code_customer}</span></TableCell>
-                              <TableCell><Badge variant={inv.geocerca ? 'default' : 'outline'}>{inv.geocerca ? 'Sí' : 'No'}</Badge></TableCell>
+                              <TableCell>
+                                {(() => {
+                                  const options = geocercasByCustomer[inv.code_customer] || [];
+                                  const canEditSucursal = isAdmin || isVerificador || isFacturacion;
+                                  if (options.length <= 1 || !canEditSucursal) {
+                                    const label = inv.nombre_sucursal || (inv.numero_geocerca ? `Sucursal #${inv.numero_geocerca}` : (inv.geocerca ? 'Principal' : 'Sin geocerca'));
+                                    return <span className="text-xs">{label}</span>;
+                                  }
+                                  const hasCurrent = !inv.id_geocerca || options.some((g: any) => g.id_geocerca === inv.id_geocerca);
+                                  return (
+                                    <select
+                                      className="h-8 w-full max-w-[180px] rounded-md border bg-background px-2 text-xs"
+                                      value={inv.id_geocerca ?? ''}
+                                      onChange={(e) => handleChangeGeocerca(inv, e.target.value)}
+                                    >
+                                      <option value="">Primaria (auto)</option>
+                                      {!hasCurrent && inv.id_geocerca && (
+                                        <option value={inv.id_geocerca}>{inv.nombre_sucursal ? `${inv.nombre_sucursal} (#${inv.numero_geocerca ?? '?'})` : `Sucursal #${inv.numero_geocerca ?? inv.id_geocerca}`}</option>
+                                      )}
+                                      {options.map((g: any) => (
+                                        <option key={g.id_geocerca} value={g.id_geocerca}>
+                                          {g.nombre_sucursal ? `${g.nombre_sucursal} (#${g.numero_geocerca})` : `Sucursal #${g.numero_geocerca}`}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  );
+                                })()}
+                              </TableCell>
                               <TableCell>
                                 {inv.foto_ubicacion ? (
                                   <div className="flex items-center gap-1">
@@ -1514,7 +1607,35 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
                           <AccordionTrigger className="p-4 hover:no-underline"><div className="text-left"><p className="font-semibold">{String(inv.reference_number || inv.id_factura)}</p><p className={`text-xs ${inv.state ? 'text-gray-300' : 'text-muted-foreground'}`}>{inv.customer_name}</p></div></AccordionTrigger>
                           <AccordionContent className="p-4 space-y-4">
                               <div className="grid grid-cols-2 gap-4 text-xs">
-                                  <div><p className={inv.state ? 'text-gray-300' : 'text-muted-foreground'}>GEOCERCA</p><Badge variant={inv.geocerca ? 'default' : 'outline'}>{inv.geocerca ? 'Sí' : 'No'}</Badge></div>
+                                  <div>
+                                    <p className={inv.state ? 'text-gray-300' : 'text-muted-foreground'}>SUCURSAL</p>
+                                    {(() => {
+                                      const options = geocercasByCustomer[inv.code_customer] || [];
+                                      const canEditSucursal = isAdmin || isVerificador || isFacturacion;
+                                      if (options.length <= 1 || !canEditSucursal) {
+                                        const label = inv.nombre_sucursal || (inv.numero_geocerca ? `Sucursal #${inv.numero_geocerca}` : (inv.geocerca ? 'Principal' : 'Sin geocerca'));
+                                        return <p className="font-medium">{label}</p>;
+                                      }
+                                      const hasCurrent = !inv.id_geocerca || options.some((g: any) => g.id_geocerca === inv.id_geocerca);
+                                      return (
+                                        <select
+                                          className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs text-foreground"
+                                          value={inv.id_geocerca ?? ''}
+                                          onChange={(e) => handleChangeGeocerca(inv, e.target.value)}
+                                        >
+                                          <option value="">Primaria (auto)</option>
+                                          {!hasCurrent && inv.id_geocerca && (
+                                            <option value={inv.id_geocerca}>{inv.nombre_sucursal ? `${inv.nombre_sucursal} (#${inv.numero_geocerca ?? '?'})` : `Sucursal #${inv.numero_geocerca ?? inv.id_geocerca}`}</option>
+                                          )}
+                                          {options.map((g: any) => (
+                                            <option key={g.id_geocerca} value={g.id_geocerca}>
+                                              {g.nombre_sucursal ? `${g.nombre_sucursal} (#${g.numero_geocerca})` : `Sucursal #${g.numero_geocerca}`}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      );
+                                    })()}
+                                  </div>
                                   <div><p className={inv.state ? 'text-gray-300' : 'text-muted-foreground'}>TOTAL</p><p className="font-bold">${(inv.net_to_pay ?? 0).toFixed(2)}</p></div>
                                   <div><p className={inv.state ? 'text-gray-300' : 'text-muted-foreground'}>PAGO</p><p>{inv.forma_pago}</p></div>
                                   <div><p className={inv.state ? 'text-gray-300' : 'text-muted-foreground'}>MONTO</p><p>${inv.monto.toFixed(2)}</p></div>
