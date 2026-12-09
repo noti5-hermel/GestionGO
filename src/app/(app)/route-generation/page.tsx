@@ -10,7 +10,10 @@ import { supabase } from "@/lib/supabase"
 import { useToast } from "@/hooks/use-toast"
 import { List, Loader2, MapPin, Search, Trash2, X } from "lucide-react"
 import { Input } from "@/components/ui/input"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
+import { fetchGeocercasByCustomers, type GeocercaRow } from "@/lib/geocerca"
 
 /**
  * @file route-generation/page.tsx
@@ -25,13 +28,28 @@ const RouteMap = dynamic(() => import("@/components/route-map-view"), {
 
 const BODEGA_LOCATION = { lat: 13.725410116705362, lng: -89.21911777270175 };
 
-// Tipo de dato para un cliente con geocerca.
+// Cada geocerca seleccionada representa una parada independiente de la ruta.
 type CustomerWithGeofence = {
   code_customer: string;
   customer_name: string;
-  geocerca: any; // Se usa 'any' para manejar tanto strings como objetos GeoJSON.
+  id_geocerca: number;
+  nombre_sucursal: string | null;
+  numero_geocerca: number;
+  stopKey: string;
+  geocerca: any;
   foto_ubicacion?: string | null;
 }
+
+type CustomerSearchResult = {
+  code_customer: string;
+  customer_name: string;
+  geocercas: GeocercaRow[];
+}
+
+const getStopKey = (codeCustomer: string, idGeocerca: number) => `${codeCustomer}:${idGeocerca}`;
+
+const getBranchLabel = (stop: Pick<CustomerWithGeofence, "nombre_sucursal" | "numero_geocerca">) =>
+  stop.nombre_sucursal ? `${stop.nombre_sucursal} (#${stop.numero_geocerca})` : `Sucursal #${stop.numero_geocerca}`;
 
 // Hook para "rebotar" la entrada del usuario y no sobrecargar las consultas.
 function useDebounce(value: string, delay: number) {
@@ -129,14 +147,18 @@ export default function RouteGenerationPage() {
   const [selectedCustomers, setSelectedCustomers] = useState<CustomerWithGeofence[]>([]);
   const [generatedRoute, setGeneratedRoute] = useState<CustomerWithGeofence[]>([]);
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<CustomerWithGeofence[]>([]);
+  const [searchResults, setSearchResults] = useState<CustomerSearchResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [pendingCustomer, setPendingCustomer] = useState<CustomerSearchResult | null>(null);
+  const [checkedGeofenceIds, setCheckedGeofenceIds] = useState<number[]>([]);
+  const [isGeofenceDialogOpen, setIsGeofenceDialogOpen] = useState(false);
+  const [pendingSelectionIsFromUrl, setPendingSelectionIsFromUrl] = useState(false);
   const { toast } = useToast();
 
   const debouncedQuery = useDebounce(searchQuery, 300);
 
-  const selectedCodes = useMemo(() => new Set(selectedCustomers.map(c => c.code_customer)), [selectedCustomers]);
+  const selectedStopKeys = useMemo(() => new Set(selectedCustomers.map(c => c.stopKey)), [selectedCustomers]);
 
   // Identidad estable: evita que el mapa recalcule la ruta con cada tecla del buscador.
   const mapCustomers = useMemo(() => generatedRoute.map(c => ({
@@ -144,7 +166,65 @@ export default function RouteGenerationPage() {
     customer_name: c.customer_name,
     geocerca: c.geocerca,
     foto_ubicacion: c.foto_ubicacion,
+    nombre_sucursal: c.nombre_sucursal,
+    numero_geocerca: c.numero_geocerca,
   })), [generatedRoute]);
+
+  const createStop = (customer: Pick<CustomerSearchResult, "code_customer" | "customer_name">, geocerca: GeocercaRow): CustomerWithGeofence => ({
+    code_customer: customer.code_customer,
+    customer_name: customer.customer_name,
+    id_geocerca: geocerca.id_geocerca,
+    nombre_sucursal: geocerca.nombre_sucursal,
+    numero_geocerca: geocerca.numero_geocerca,
+    stopKey: getStopKey(customer.code_customer, geocerca.id_geocerca),
+    geocerca: geocerca.geocerca,
+    foto_ubicacion: geocerca.foto_sucursal,
+  });
+
+  const openGeofenceSelector = (customer: CustomerSearchResult, fromUrl = false) => {
+    const availableGeocercas = customer.geocercas.filter(
+      geocerca => !selectedStopKeys.has(getStopKey(customer.code_customer, geocerca.id_geocerca))
+    );
+    const primary = customer.geocercas[0];
+    const defaultGeocerca = primary && availableGeocercas.some(g => g.id_geocerca === primary.id_geocerca)
+      ? primary
+      : availableGeocercas[0];
+
+    setPendingCustomer(customer);
+    setCheckedGeofenceIds(defaultGeocerca ? [defaultGeocerca.id_geocerca] : []);
+    setPendingSelectionIsFromUrl(fromUrl);
+    setSearchOpen(false);
+    setIsGeofenceDialogOpen(true);
+  };
+
+  const addStops = (stops: CustomerWithGeofence[]) => {
+    setSelectedCustomers(prev => {
+      const existing = new Set(prev.map(stop => stop.stopKey));
+      return [...prev, ...stops.filter(stop => !existing.has(stop.stopKey))];
+    });
+  };
+
+  const handleConfirmGeofenceSelection = () => {
+    if (!pendingCustomer) return;
+    const stops = pendingCustomer.geocercas
+      .filter(geocerca => checkedGeofenceIds.includes(geocerca.id_geocerca))
+      .filter(geocerca => !selectedStopKeys.has(getStopKey(pendingCustomer.code_customer, geocerca.id_geocerca)))
+      .map(geocerca => createStop(pendingCustomer, geocerca));
+
+    if (stops.length === 0) return;
+
+    addStops(stops);
+    if (pendingSelectionIsFromUrl) {
+      setGeneratedRoute(stops);
+      toast({ title: "Ruta generada", description: `${stops.length} parada(s) de ${pendingCustomer.customer_name} agregada(s) al mapa.` });
+    }
+    setIsGeofenceDialogOpen(false);
+    setPendingCustomer(null);
+    setCheckedGeofenceIds([]);
+    setPendingSelectionIsFromUrl(false);
+    setSearchQuery("");
+    setSearchResults([]);
+  };
 
   /**
    * Si llega un parÃ¡metro `?customer=<cÃ³digo>` en la URL, carga automÃ¡ticamente
@@ -156,33 +236,38 @@ export default function RouteGenerationPage() {
     if (!customerParam) return;
 
     let cancelled = false;
-    supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca, foto_ubicacion')
-      .eq('code_customer', customerParam)
-      .not('geocerca', 'is', null)
-      .maybeSingle()
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        if (!error && data) {
-          const customer = data as CustomerWithGeofence;
-          setSelectedCustomers(prev =>
-            prev.some(c => c.code_customer === customer.code_customer) ? prev : [...prev, customer]
-          );
-          setGeneratedRoute([customer]);
-          toast({
-            title: "Ruta generada",
-            description: `${customer.customer_name} agregado al mapa.`,
-          });
+    (async () => {
+      const { data } = await supabase
+        .from('customer')
+        .select('code_customer, customer_name')
+        .eq('code_customer', customerParam)
+        .maybeSingle();
+      if (cancelled) return;
+      if (data) {
+        const geoMap = await fetchGeocercasByCustomers(supabase as any, [data.code_customer]);
+        const geoEntry = geoMap.get(data.code_customer);
+        if (geoEntry?.all.length) {
+          const customer: CustomerSearchResult = {
+            code_customer: data.code_customer,
+            customer_name: data.customer_name,
+            geocercas: geoEntry.all,
+          };
+          if (customer.geocercas.length > 1) {
+            openGeofenceSelector(customer, true);
+          } else {
+            const stop = createStop(customer, customer.geocercas[0]);
+            addStops([stop]);
+            setGeneratedRoute([stop]);
+            toast({ title: "Ruta generada", description: `${stop.customer_name} agregado al mapa.` });
+          }
         } else {
-          toast({
-            title: "Cliente no encontrado",
-            description: "El cliente no tiene una ubicaciÃ³n registrada.",
-            variant: "destructive",
-          });
+          toast({ title: "Cliente sin geocerca", description: "El cliente no tiene una geocerca activa registrada.", variant: "destructive" });
         }
-        window.history.replaceState(null, '', '/route-generation');
-      });
+      } else {
+        toast({ title: "Cliente no encontrado", description: "No se encontró el cliente.", variant: "destructive" });
+      }
+      window.history.replaceState(null, '', '/route-generation');
+    })();
     return () => { cancelled = true; };
   }, [toast]);
 
@@ -200,29 +285,38 @@ export default function RouteGenerationPage() {
     let cancelled = false;
     setIsSearching(true);
     const pattern = `%${query}%`;
-    supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca, foto_ubicacion')
-      .not('geocerca', 'is', null)
-      .or(`code_customer.ilike.${pattern},customer_name.ilike.${pattern}`)
-      .limit(10)
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        setIsSearching(false);
-        if (!error) setSearchResults((data || []) as CustomerWithGeofence[]);
-      });
+    (async () => {
+      const { data: customers } = await supabase
+        .from('customer')
+        .select('code_customer, customer_name')
+        .or(`code_customer.ilike.${pattern},customer_name.ilike.${pattern}`)
+        .limit(20);
+      if (cancelled) return;
+      const codes = (customers || []).map((c: any) => c.code_customer);
+      const geoMap = await fetchGeocercasByCustomers(supabase as any, codes);
+      if (cancelled) return;
+      const results = (customers || [])
+        .map((c: any): CustomerSearchResult | null => {
+          const geoEntry = geoMap.get(c.code_customer);
+          if (!geoEntry?.all.length) return null;
+          return { code_customer: c.code_customer, customer_name: c.customer_name, geocercas: geoEntry.all };
+        })
+        .filter((customer): customer is CustomerSearchResult => customer !== null);
+      setIsSearching(false);
+      setSearchResults(results.slice(0, 10));
+    })();
     return () => { cancelled = true; };
   }, [debouncedQuery]);
 
   /**
    * Agrega un cliente a la lista de seleccionados.
    */
-  const handleAddCustomer = (customer: CustomerWithGeofence) => {
-    setSelectedCustomers(prev =>
-      prev.some(c => c.code_customer === customer.code_customer)
-        ? prev
-        : [...prev, customer]
-    );
+  const handleAddCustomer = (customer: CustomerSearchResult) => {
+    if (customer.geocercas.length > 1) {
+      openGeofenceSelector(customer);
+      return;
+    }
+    addStops([createStop(customer, customer.geocercas[0])]);
     setSearchQuery("");
     setSearchResults([]);
     setSearchOpen(false);
@@ -231,8 +325,8 @@ export default function RouteGenerationPage() {
   /**
    * Quita un cliente de la lista de seleccionados.
    */
-  const handleRemoveCustomer = (customerId: string) => {
-    setSelectedCustomers(prev => prev.filter(c => c.code_customer !== customerId));
+  const handleRemoveCustomer = (stopKey: string) => {
+    setSelectedCustomers(prev => prev.filter(c => c.stopKey !== stopKey));
   };
 
   /**
@@ -298,14 +392,15 @@ export default function RouteGenerationPage() {
     window.open(googleMapsUrl, '_blank');
   };
 
-  const handleRemoveFromGeneratedRoute = (customerId: string) => {
+  const handleRemoveFromGeneratedRoute = (stopKey: string) => {
     // Remove from the visual generated list
-    setGeneratedRoute(prev => prev.filter(c => c.code_customer !== customerId));
+    setGeneratedRoute(prev => prev.filter(c => c.stopKey !== stopKey));
     // Remove from the selected list
-    handleRemoveCustomer(customerId);
+    handleRemoveCustomer(stopKey);
   };
 
   return (
+    <>
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 md:gap-6">
       {/* Columna de SelecciÃ³n de Clientes */}
       <Card className="lg:col-span-1 flex flex-col">
@@ -347,21 +442,27 @@ export default function RouteGenerationPage() {
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                       <span className="text-sm">Buscando...</span>
                     </div>
-                  ) : searchResults.filter(c => !selectedCodes.has(c.code_customer)).length > 0 ? (
+                  ) : searchResults.filter(customer => customer.geocercas.some(
+                    geocerca => !selectedStopKeys.has(getStopKey(customer.code_customer, geocerca.id_geocerca))
+                  )).length > 0 ? (
                     searchResults
-                      .filter(c => !selectedCodes.has(c.code_customer))
+                      .filter(customer => customer.geocercas.some(
+                        geocerca => !selectedStopKeys.has(getStopKey(customer.code_customer, geocerca.id_geocerca))
+                      ))
                       .map(customer => (
                         <div
                           key={customer.code_customer}
                           onMouseDown={() => handleAddCustomer(customer)}
                           className="flex cursor-pointer items-center rounded-sm px-2 py-2 text-sm outline-none hover:bg-accent"
                         >
-                          {customer.customer_name} <span className="ml-auto text-xs text-muted-foreground">{customer.code_customer}</span>
+                          {customer.customer_name}
+                          {customer.geocercas.length > 1 && <span className="ml-2 text-xs text-muted-foreground">{customer.geocercas.length} geocercas</span>}
+                          <span className="ml-auto text-xs text-muted-foreground">{customer.code_customer}</span>
                         </div>
                       ))
                   ) : (
                     <div className="p-4 text-center text-sm text-muted-foreground">
-                      {searchResults.length > 0 ? 'Cliente ya seleccionado.' : 'No se encontraron resultados.'}
+                      {searchResults.length > 0 ? 'Todas las geocercas disponibles ya están seleccionadas.' : 'No se encontraron resultados.'}
                     </div>
                   )}
                 </div>
@@ -374,12 +475,12 @@ export default function RouteGenerationPage() {
             {selectedCustomers.length > 0 ? (
               <div className="space-y-2">
                 {selectedCustomers.map(customer => (
-                  <div key={customer.code_customer} className={cn("flex items-center justify-between rounded-md border p-2 bg-muted/50")}>
+                  <div key={customer.stopKey} className={cn("flex items-center justify-between rounded-md border p-2 bg-muted/50")}>
                     <div className="min-w-0">
                       <p className="truncate text-sm font-medium">{customer.customer_name}</p>
-                      <p className="text-xs text-muted-foreground">{customer.code_customer}</p>
+                      <p className="text-xs text-muted-foreground">{customer.code_customer} — {getBranchLabel(customer)}</p>
                     </div>
-                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => handleRemoveCustomer(customer.code_customer)}>
+                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => handleRemoveCustomer(customer.stopKey)}>
                       <X className="h-4 w-4 text-destructive" />
                     </Button>
                   </div>
@@ -414,9 +515,9 @@ export default function RouteGenerationPage() {
                 <ScrollArea className="max-h-[300px]">
                     <ol className="list-decimal list-inside space-y-2">
                     {generatedRoute.map(customer => (
-                        <li key={customer.code_customer} className="flex items-center justify-between">
-                            <span>{customer.customer_name} <span className="text-xs text-muted-foreground">({customer.code_customer})</span></span>
-                             <Button variant="ghost" size="icon" onClick={() => handleRemoveFromGeneratedRoute(customer.code_customer)}>
+                        <li key={customer.stopKey} className="flex items-center justify-between">
+                            <span>{customer.customer_name} <span className="text-xs text-muted-foreground">({customer.code_customer}) — {getBranchLabel(customer)}</span></span>
+                             <Button variant="ghost" size="icon" onClick={() => handleRemoveFromGeneratedRoute(customer.stopKey)}>
                                 <Trash2 className="h-4 w-4 text-destructive" />
                             </Button>
                         </li>
@@ -433,5 +534,56 @@ export default function RouteGenerationPage() {
         </CardContent>
       </Card>
     </div>
+    <Dialog open={isGeofenceDialogOpen} onOpenChange={(open) => {
+      setIsGeofenceDialogOpen(open);
+      if (!open) {
+        setPendingCustomer(null);
+        setCheckedGeofenceIds([]);
+        setPendingSelectionIsFromUrl(false);
+      }
+    }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Seleccionar geocercas</DialogTitle>
+          <DialogDescription>
+            Elija una o varias sucursales de {pendingCustomer?.customer_name}.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          {pendingCustomer?.geocercas.map(geocerca => {
+            const stopKey = getStopKey(pendingCustomer.code_customer, geocerca.id_geocerca);
+            const alreadyAdded = selectedStopKeys.has(stopKey);
+            return (
+              <div key={geocerca.id_geocerca} className={cn("flex items-center gap-3 rounded-md border p-3", alreadyAdded && "opacity-50")}>
+                <Checkbox
+                  id={`geofence-${geocerca.id_geocerca}`}
+                  checked={alreadyAdded || checkedGeofenceIds.includes(geocerca.id_geocerca)}
+                  disabled={alreadyAdded}
+                  onCheckedChange={(checked) => setCheckedGeofenceIds(current =>
+                    checked
+                      ? [...new Set([...current, geocerca.id_geocerca])]
+                      : current.filter(id => id !== geocerca.id_geocerca)
+                  )}
+                />
+                <Label htmlFor={`geofence-${geocerca.id_geocerca}`} className="flex-1 text-sm cursor-pointer">
+                  #{geocerca.numero_geocerca} — {geocerca.nombre_sucursal || `Sucursal #${geocerca.numero_geocerca}`}
+                  {alreadyAdded && <span className="ml-2 text-xs text-muted-foreground">Ya agregada</span>}
+                </Label>
+                <span className="text-xs text-muted-foreground">Activa</span>
+              </div>
+            );
+          })}
+        </div>
+        <DialogFooter>
+          <Button
+            onClick={handleConfirmGeofenceSelection}
+            disabled={!pendingCustomer || !checkedGeofenceIds.some(id => !selectedStopKeys.has(getStopKey(pendingCustomer.code_customer, id)))}
+          >
+            Agregar seleccionada(s)
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+    </>
   )
 }
