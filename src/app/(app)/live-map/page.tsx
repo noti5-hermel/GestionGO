@@ -7,6 +7,7 @@ import type { RouteResolvedPayload } from '@/components/route-map-view';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { supabase } from '@/lib/supabase';
 import { applyOptimizedInvoiceOrder, getDespachoRuta, saveDespachoRuta, type DespachoRuta } from '@/lib/despacho-ruta';
+import { fetchGeocercasByCustomers, pickPrimaryGeocerca, pickPrimaryFoto } from '@/lib/geocerca';
 import { useToast } from '@/hooks/use-toast';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Input } from '@/components/ui/input';
@@ -141,30 +142,40 @@ export default function LiveMapPage() {
         if (invoiceIds.length > 0) {
           const invoiceDetailsMap = new Map(facDespacho.map(item => [item.id_factura, { id_fac_desp: item.id_fac_desp, state: item.state, comprobante: item.comprobante, orden_visita: item.orden_visita }]));
 
-          const { data: facturacionData, error: facturacionError } = await supabase.from('facturacion').select('id_factura, code_customer, reference_number').in('id_factura', invoiceIds);
-          
+          const { data: facturacionData } = await supabase
+            .from('facturacion')
+            .select('id_factura, code_customer, reference_number, customer_name')
+            .in('id_factura', invoiceIds);
+
           if (facturacionData) {
             const customerCodes = [...new Set(facturacionData.map(item => item.code_customer))];
+            const geocercasMap = await fetchGeocercasByCustomers(supabase as any, customerCodes);
 
-            const { data: customersData, error: customersError } = await supabase.from('customer').select('code_customer, customer_name, geocerca, foto_ubicacion').in('code_customer', customerCodes).not('geocerca', 'is', null);
-            
-            if (customersData) {
-              const enrichedCustomers = customersData.map(customer => {
-                  const factRow = facturacionData.find(f => f.code_customer === customer.code_customer);
-                  const invoiceId = factRow?.id_factura;
-                  const details = invoiceId ? invoiceDetailsMap.get(invoiceId) : { id_fac_desp: undefined, state: false, comprobante: null, orden_visita: null };
-                  return { ...customer, ...details, reference_number: factRow?.reference_number ?? null };
-              });
-              
-              // Ordenar clientes por `orden_visita` si existe, sino, mantener el orden de la BD.
-              enrichedCustomers.sort((a,b) => {
-                const orderA = a.orden_visita === null ? Infinity : a.orden_visita;
-                const orderB = b.orden_visita === null ? Infinity : b.orden_visita;
-                return orderA - orderB;
-              });
+            const enrichedCustomers = facturacionData
+              .map(factRow => {
+                const geoEntry = geocercasMap.get(factRow.code_customer);
+                const geocerca = pickPrimaryGeocerca(geoEntry);
+                if (!geocerca) return null; // sin geocerca activa, no se muestra en mapa
+                const details = invoiceDetailsMap.get(factRow.id_factura) || { id_fac_desp: undefined, state: false, comprobante: null, orden_visita: null };
+                return {
+                  code_customer: factRow.code_customer,
+                  customer_name: factRow.customer_name,
+                  geocerca,
+                  foto_ubicacion: pickPrimaryFoto(geoEntry),
+                  reference_number: factRow.reference_number ?? null,
+                  ...details,
+                };
+              })
+              .filter(Boolean) as any[];
 
-              setCustomerGeofences(enrichedCustomers as Customer[]);
-            }
+            // Ordenar por orden_visita si existe
+            enrichedCustomers.sort((a: any, b: any) => {
+              const orderA = a.orden_visita === null || a.orden_visita === undefined ? Infinity : a.orden_visita;
+              const orderB = b.orden_visita === null || b.orden_visita === undefined ? Infinity : b.orden_visita;
+              return orderA - orderB;
+            });
+
+            setCustomerGeofences(enrichedCustomers as Customer[]);
           }
         } else {
             setCustomerGeofences([]);

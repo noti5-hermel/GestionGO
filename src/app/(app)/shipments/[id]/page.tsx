@@ -21,6 +21,7 @@ import Image from "next/image"
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert"
 import { generateShipmentPDF } from "@/lib/generate-shipment-pdf"
 import { optimizeOrderLocally } from "@/lib/route-chunks"
+import { fetchGeocercasByCustomers, pickPrimaryGeocerca, pickPrimaryFoto, updatePrimaryGeocercaFoto } from "@/lib/geocerca"
 import { PdfPreviewModal } from "@/components/pdf-preview-modal"
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion"
 import { AsyncCombobox } from "@/components/ui/async-combobox"
@@ -100,7 +101,7 @@ export type ShipmentInvoice = {
   tax_type?: string
   net_to_pay: number
   geocerca?: any;
-  foto_ubicacion?: string;
+  foto_ubicacion?: string | null;
 }
 
 type ShipmentInvoiceWithLocation = ShipmentInvoice & {
@@ -233,7 +234,10 @@ export default function ShipmentDetailPage() {
               toast({ title: "Error", description: "No se pudieron cargar los datos de facturas.", variant: "destructive" });
           } else {
               const customerCodes = (invoicesData || []).map(inv => inv.code_customer)
-              const { data: customersData, error: customersError } = await supabase.from('customer').select('code_customer, id_impuesto, geocerca, foto_ubicacion').in('code_customer', customerCodes)
+              const [{ data: customersData, error: customersError }, geocercasMap] = await Promise.all([
+                supabase.from('customer').select('code_customer, id_impuesto').in('code_customer', customerCodes),
+                fetchGeocercasByCustomers(supabase as any, customerCodes),
+              ]);
               if (customersError) {
                   toast({ title: "Error", description: "No se pudieron cargar los datos de clientes.", variant: "destructive" });
               } else {
@@ -243,7 +247,14 @@ export default function ShipmentDetailPage() {
                       toast({ title: "Error", description: "No se pudieron cargar los tipos de impuesto.", variant: "destructive" });
                   } else {
                       const taxMap = new Map((taxesData || []).map(t => [t.id_impuesto, t.impt_desc]))
-                      const customerMap = new Map((customersData || []).map(c => [c.code_customer, { tax: taxMap.get(c.id_impuesto), geofence: c.geocerca, foto_ubicacion: c.foto_ubicacion }]));
+                      const customerMap = new Map((customersData || []).map(c => {
+                        const geoEntry = geocercasMap.get(c.code_customer);
+                        return [c.code_customer, {
+                          tax: taxMap.get(c.id_impuesto),
+                          geofence: pickPrimaryGeocerca(geoEntry),
+                          foto_ubicacion: pickPrimaryFoto(geoEntry),
+                        }];
+                      }));
 
                       const invoiceInfoMap = new Map((invoicesData || []).map(i => [i.id_factura, {
                         reference_number: i.reference_number,
@@ -388,7 +399,7 @@ export default function ShipmentDetailPage() {
         const oldFileName = editingShipmentInvoice.foto_ubicacion.split('/').pop();
         if (oldFileName) await supabase.storage.from(BUCKET_UBICACION).remove([oldFileName]);
     }
-    if (!selectedFileUbicacion) return editingShipmentInvoice?.foto_ubicacion;
+    if (!selectedFileUbicacion) return editingShipmentInvoice?.foto_ubicacion ?? undefined;
     setLoading(true);
     const fileName = `UBIC-${editingShipmentInvoice?.id_factura}-${Date.now()}.jpg`;
     const { error } = await supabase.storage.from(BUCKET_UBICACION).upload(fileName, selectedFileUbicacion, { cacheControl: '3600', upsert: false });
@@ -462,7 +473,7 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
       }
 
       if (ubicacionUrl) {
-          await supabase.from('customer').update({ foto_ubicacion: ubicacionUrl }).eq('code_customer', editingShipmentInvoice.code_customer);
+          await updatePrimaryGeocercaFoto(supabase as any, editingShipmentInvoice.code_customer, ubicacionUrl);
       }
 
       // 3. Actualizar la base de datos
@@ -602,7 +613,7 @@ const handleUpdateInvoice = async (values: ShipmentInvoiceEditValues) => {
         await supabase.from('customer').update({ last_known_location: `POINT(${longitude} ${latitude})` }).eq('code_customer', invoiceForCamera.code_customer);
       }
     } else {
-      const { error } = await supabase.from('customer').update({ foto_ubicacion: publicUrl }).eq('code_customer', invoiceForCamera.code_customer);
+      const { error } = await updatePrimaryGeocercaFoto(supabase as any, invoiceForCamera.code_customer, publicUrl);
       dbError = error;
     }
     setLoading(false);

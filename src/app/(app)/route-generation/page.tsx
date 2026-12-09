@@ -11,6 +11,7 @@ import { useToast } from "@/hooks/use-toast"
 import { List, Loader2, MapPin, Search, Trash2, X } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
+import { fetchGeocercasByCustomers, pickPrimaryGeocerca, pickPrimaryFoto } from "@/lib/geocerca"
 
 /**
  * @file route-generation/page.tsx
@@ -156,33 +157,32 @@ export default function RouteGenerationPage() {
     if (!customerParam) return;
 
     let cancelled = false;
-    supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca, foto_ubicacion')
-      .eq('code_customer', customerParam)
-      .not('geocerca', 'is', null)
-      .maybeSingle()
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        if (!error && data) {
-          const customer = data as CustomerWithGeofence;
+    (async () => {
+      const { data } = await supabase
+        .from('customer')
+        .select('code_customer, customer_name')
+        .eq('code_customer', customerParam)
+        .maybeSingle();
+      if (cancelled) return;
+      if (data) {
+        const geoMap = await fetchGeocercasByCustomers(supabase as any, [data.code_customer]);
+        const geoEntry = geoMap.get(data.code_customer);
+        const geocerca = pickPrimaryGeocerca(geoEntry);
+        if (geocerca) {
+          const customer = { code_customer: data.code_customer, customer_name: data.customer_name, geocerca, foto_ubicacion: pickPrimaryFoto(geoEntry) } as CustomerWithGeofence;
           setSelectedCustomers(prev =>
             prev.some(c => c.code_customer === customer.code_customer) ? prev : [...prev, customer]
           );
           setGeneratedRoute([customer]);
-          toast({
-            title: "Ruta generada",
-            description: `${customer.customer_name} agregado al mapa.`,
-          });
+          toast({ title: "Ruta generada", description: `${customer.customer_name} agregado al mapa.` });
         } else {
-          toast({
-            title: "Cliente no encontrado",
-            description: "El cliente no tiene una ubicaciÃ³n registrada.",
-            variant: "destructive",
-          });
+          toast({ title: "Cliente sin geocerca", description: "El cliente no tiene una geocerca activa registrada.", variant: "destructive" });
         }
-        window.history.replaceState(null, '', '/route-generation');
-      });
+      } else {
+        toast({ title: "Cliente no encontrado", description: "No se encontró el cliente.", variant: "destructive" });
+      }
+      window.history.replaceState(null, '', '/route-generation');
+    })();
     return () => { cancelled = true; };
   }, [toast]);
 
@@ -200,17 +200,27 @@ export default function RouteGenerationPage() {
     let cancelled = false;
     setIsSearching(true);
     const pattern = `%${query}%`;
-    supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca, foto_ubicacion')
-      .not('geocerca', 'is', null)
-      .or(`code_customer.ilike.${pattern},customer_name.ilike.${pattern}`)
-      .limit(10)
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        setIsSearching(false);
-        if (!error) setSearchResults((data || []) as CustomerWithGeofence[]);
-      });
+    (async () => {
+      const { data: customers } = await supabase
+        .from('customer')
+        .select('code_customer, customer_name')
+        .or(`code_customer.ilike.${pattern},customer_name.ilike.${pattern}`)
+        .limit(20);
+      if (cancelled) return;
+      const codes = (customers || []).map((c: any) => c.code_customer);
+      const geoMap = await fetchGeocercasByCustomers(supabase as any, codes);
+      if (cancelled) return;
+      const results = (customers || [])
+        .map((c: any) => {
+          const geoEntry = geoMap.get(c.code_customer);
+          const geocerca = pickPrimaryGeocerca(geoEntry);
+          if (!geocerca) return null;
+          return { code_customer: c.code_customer, customer_name: c.customer_name, geocerca, foto_ubicacion: pickPrimaryFoto(geoEntry) } as CustomerWithGeofence;
+        })
+        .filter(Boolean) as CustomerWithGeofence[];
+      setIsSearching(false);
+      setSearchResults(results.slice(0, 10));
+    })();
     return () => { cancelled = true; };
   }, [debouncedQuery]);
 

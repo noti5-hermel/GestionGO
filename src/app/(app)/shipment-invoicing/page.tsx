@@ -324,7 +324,6 @@ export default function ShipmentInvoicingPage() {
   
   /** Obtiene todas las facturas para los selectores y la asignación. */
   const fetchInvoices = async () => {
-    // Añadimos el join con 'customer' para obtener la geocerca
     const { data, error } = await supabase
         .from('facturacion')
         .select(`
@@ -334,17 +333,25 @@ export default function ShipmentInvoicingPage() {
             fecha_import,
             net_to_pay, 
             customer_name, 
-            code_customer,
-            customer ( geocerca )
+            code_customer
         `);
     if (error) {
       toast({ title: "Error", description: "No se pudieron cargar las facturas.", variant: "destructive" });
     } else {
-      // Mapeamos los datos para aplanar la estructura y que 'geocerca' sea una propiedad directa
-      const formattedInvoices = data.map(inv => ({
+      const rows = (data || []) as any[];
+      const codes = Array.from(new Set(rows.map(inv => inv.code_customer).filter(Boolean)));
+      let codesWithGeocerca = new Set<string>();
+      if (codes.length > 0) {
+        const { data: geoRows } = await supabase
+          .from('geocerca')
+          .select('code_customer')
+          .in('code_customer', codes)
+          .eq('activa', true);
+        codesWithGeocerca = new Set((geoRows || []).map((g: any) => g.code_customer));
+      }
+      const formattedInvoices = rows.map(inv => ({
           ...inv,
-          geocerca: inv.customer ? (inv.customer as any).geocerca : null,
-          customer: undefined // eliminamos el objeto anidado
+          geocerca: codesWithGeocerca.has(inv.code_customer) ? true : null,
       }));
       setAllInvoices(formattedInvoices as Invoice[]);
     }

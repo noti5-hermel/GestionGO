@@ -10,6 +10,7 @@ import { supabase } from '@/lib/supabase';
 import { useToast } from '@/hooks/use-toast';
 import type { MapCustomer, RouteResolvedPayload } from '@/components/route-map-view';
 import { applyOptimizedInvoiceOrder, getDespachoRuta, saveDespachoRuta, type DespachoRuta } from '@/lib/despacho-ruta';
+import { fetchGeocercasByCustomers, pickPrimaryGeocerca, pickPrimaryFoto } from '@/lib/geocerca';
 
 /**
  * @file route-map/page.tsx
@@ -149,24 +150,17 @@ export default function RouteMapPage() {
 
     const customerCodes = [...new Set((facturacionData || []).map(f => f.code_customer))] as string[];
 
-    const { data: customersData, error: custError } = await supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca, foto_ubicacion')
-      .in('code_customer', customerCodes);
-
-    if (custError) { setCustomers([]); setLoading(false); return; }
-
-    const customerMap = new Map((customersData || []).map(c => [c.code_customer, { geocerca: c.geocerca, foto_ubicacion: c.foto_ubicacion }]));
+    const geocercasMap = await fetchGeocercasByCustomers(supabase as any, customerCodes);
 
     const enriched = (facturacionData || []).map(f => {
       const details = invoiceStateMap.get(f.id_factura) || { id_fac_desp: undefined, state: false, orden_visita: null };
-      const customer = customerMap.get(f.code_customer);
+      const geoEntry = geocercasMap.get(f.code_customer);
       return {
         code_customer: f.code_customer,
         customer_name: f.customer_name,
         reference_number: f.reference_number,
-        geocerca: customer?.geocerca ?? null,
-        foto_ubicacion: customer?.foto_ubicacion ?? null,
+        geocerca: pickPrimaryGeocerca(geoEntry),
+        foto_ubicacion: pickPrimaryFoto(geoEntry),
         state: details.state === true,
         orden_visita: details.orden_visita,
         id_fac_desp: details.id_fac_desp,

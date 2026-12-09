@@ -24,11 +24,14 @@ import {
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { PlusCircle, Trash2, Pencil, Upload, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, FilterX, Search, Download, X } from "lucide-react"
+import { PlusCircle, Trash2, Pencil, Upload, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, FilterX, Search, Download, X, MapPin, Loader2 } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { useToast } from "@/hooks/use-toast"
 import { Textarea } from "@/components/ui/textarea"
+import { Switch } from "@/components/ui/switch"
+import { Label } from "@/components/ui/label"
 import Image from "next/image"
+import { fetchGeocercasByCustomers, pickPrimaryGeocerca, pickPrimaryFoto, updatePrimaryGeocercaFoto } from "@/lib/geocerca"
 
 /**
  * @file customers/page.tsx
@@ -58,6 +61,20 @@ const customerSchema = z.object({
   coordinates: z.string().optional(),
   foto_ubicacion: z.string().optional().nullable(),
 })
+
+type GeoRow = { id_geocerca: number; code_customer: string; nombre_sucursal: string | null; numero_geocerca: number; geocerca: any; activa: boolean; };
+
+function circleWkt(lat: number, lon: number, radiusMeters = 300, points = 32) {
+  const coords: string[] = [];
+  const R = 6371000;
+  for (let i = 0; i <= points; i++) {
+    const angle = (i / points) * 2 * Math.PI;
+    const dLat = (radiusMeters / R) * Math.sin(angle) * (180 / Math.PI);
+    const dLon = (radiusMeters / (R * Math.cos((lat * Math.PI) / 180))) * Math.cos(angle) * (180 / Math.PI);
+    coords.push(`${lon + dLon} ${lat + dLat}`);
+  }
+  return `SRID=4326;POLYGON((${coords.join(', ')}))`;
+}
 
 // Tipos de datos para la gestión de clientes.
 type Customer = {
@@ -147,6 +164,14 @@ export default function CustomersPage() {
   const [fotoPreview, setFotoPreview] = useState<string>('');
   // Indica si se debe eliminar la foto de sucursal existente.
   const [fotoRemoved, setFotoRemoved] = useState(false);
+
+  // --- GEOCERCAS POR CLIENTE (modal) ---
+  const [geoDialogCustomer, setGeoDialogCustomer] = useState<Customer | null>(null);
+  const [geoRows, setGeoRows] = useState<GeoRow[]>([]);
+  const [geoLoading, setGeoLoading] = useState(false);
+  const [editingGeo, setEditingGeo] = useState<GeoRow | null>(null);
+  const [geoSaving, setGeoSaving] = useState(false);
+  const [geoForm, setGeoForm] = useState({ nombre_sucursal: '', numero_geocerca: 1, activa: true, coordinates: '', geocerca: '' });
   
   // --- ESTADOS DE FILTRADO Y PAGINACIÓN ---
   const [currentPage, setCurrentPage] = useState(1);
@@ -185,7 +210,7 @@ export default function CustomersPage() {
     // Construye la consulta a Supabase de forma dinámica.
     let query = supabase
       .from('customer')
-      .select('code_customer,customer_name,id_impuesto,id_term,ruta,geocerca,last_known_location,foto_ubicacion', { count: 'exact' });
+      .select('code_customer,customer_name,id_impuesto,id_term,ruta,last_known_location', { count: 'exact' });
 
     // Aplica el filtro de búsqueda si existe.
     if (searchQuery) {
@@ -215,7 +240,18 @@ export default function CustomersPage() {
         variant: "destructive",
       })
     } else {
-      setCustomers(data as Customer[]);
+      const rows = (data as any[]) || [];
+      const codes = rows.map((c: any) => c.code_customer);
+      const geoMap = await fetchGeocercasByCustomers(supabase as any, codes);
+      const merged = rows.map((c: any) => {
+        const geoEntry = geoMap.get(c.code_customer);
+        return {
+          ...c,
+          geocerca: pickPrimaryGeocerca(geoEntry),
+          foto_ubicacion: pickPrimaryFoto(geoEntry),
+        };
+      });
+      setCustomers(merged as Customer[]);
       setTotalCustomers(count ?? 0); // Actualiza el conteo total para la paginación.
     }
   }, [currentPage, searchQuery, filterRuta, filterTerm, filterTax, toast]);
@@ -310,8 +346,8 @@ export default function CustomersPage() {
     // Solo se envían los campos que no son de la geocerca
     const { geocerca, last_known_location, coordinates, ...customerData } = values;
 
-    // Lógica de coordenadas: genera last_known_location y limpia geocerca (prioridad).
-    let coordinatesData: { last_known_location: string; geocerca: null } | null = null;
+    // Lógica de coordenadas: genera last_known_location (la geocerca se gestiona en tabla geocerca).
+    let coordinatesData: { last_known_location: string } | null = null;
     const coordsRaw = (coordinates || '').trim();
     if (coordsRaw) {
       const coords = coordsRaw.split(',').map(c => c.trim());
@@ -324,10 +360,11 @@ export default function CustomersPage() {
         return;
       }
       const [lat, lon] = coords.map(parseFloat);
-      coordinatesData = { last_known_location: `POINT(${lon} ${lat})`, geocerca: null };
+      coordinatesData = { last_known_location: `POINT(${lon} ${lat})` };
     }
 
     // Maneja la foto de sucursal: subir nueva, conservar o eliminar.
+    let newFotoUrl: string | null | undefined = undefined; // undefined = no tocar
     if (fotoFile) {
       const fileName = `UBIC-${values.code_customer}-${Date.now()}.jpg`;
       const oldUrl = editingCustomer?.foto_ubicacion;
@@ -337,22 +374,18 @@ export default function CustomersPage() {
       }
       const { error: uploadError } = await supabase.storage.from(BUCKET_UBICACION).upload(fileName, fotoFile, { cacheControl: '3600', upsert: false });
       if (uploadError) {
-        toast({
-          title: "Error al subir foto",
-          description: uploadError.message,
-          variant: "destructive",
-        });
+        toast({ title: "Error al subir foto", description: uploadError.message, variant: "destructive" });
         return;
       }
       const { data: { publicUrl } } = supabase.storage.from(BUCKET_UBICACION).getPublicUrl(fileName);
-      customerData.foto_ubicacion = publicUrl;
+      newFotoUrl = publicUrl;
     } else if (fotoRemoved) {
       const oldUrl = editingCustomer?.foto_ubicacion;
       if (oldUrl) {
         const oldFileName = oldUrl.split('/').pop();
         if (oldFileName) await supabase.storage.from(BUCKET_UBICACION).remove([oldFileName]);
       }
-      customerData.foto_ubicacion = null;
+      newFotoUrl = null;
     }
 
     if (editingCustomer) {
@@ -383,6 +416,12 @@ export default function CustomersPage() {
         const { error: rpcError } = await supabase.rpc('generate_geofences_from_last_location');
         if (rpcError) {
           toast({ title: "Coordenadas guardadas", description: "No se pudo regenerar la geocerca automáticamente. Regenere desde Geocercas.", variant: "destructive" });
+        }
+      }
+      if (newFotoUrl !== undefined) {
+        const { error: fotoErr } = await updatePrimaryGeocercaFoto(supabase as any, values.code_customer, newFotoUrl);
+        if (fotoErr) {
+          toast({ title: "Foto no asociada", description: "La foto se subió pero no se pudo asociar a la geocerca del cliente.", variant: "destructive" });
         }
       }
       toast({
@@ -627,6 +666,105 @@ export default function CustomersPage() {
     setEditingCustomer(customer);
     setIsDialogOpen(true);
   }
+
+  // --- Geocercas por cliente ---
+  const resetGeoForm = () => setGeoForm({ nombre_sucursal: '', numero_geocerca: 1, activa: true, coordinates: '', geocerca: '' });
+
+  const loadGeoRows = async (codeCustomer: string) => {
+    setGeoLoading(true);
+    const { data, error } = await supabase
+      .from('geocerca')
+      .select('id_geocerca, code_customer, nombre_sucursal, numero_geocerca, geocerca, activa')
+      .eq('code_customer', codeCustomer)
+      .order('numero_geocerca', { ascending: true });
+    setGeoLoading(false);
+    if (error) {
+      toast({ title: 'Error', description: 'No se pudieron cargar las geocercas.', variant: 'destructive' });
+      setGeoRows([]);
+    } else {
+      setGeoRows((data as any[]) || []);
+    }
+  };
+
+  const openGeoDialog = async (customer: Customer) => {
+    setGeoDialogCustomer(customer);
+    setEditingGeo(null);
+    resetGeoForm();
+    await loadGeoRows(customer.code_customer);
+  };
+
+  const closeGeoDialog = () => {
+    setGeoDialogCustomer(null);
+    setGeoRows([]);
+    setEditingGeo(null);
+    resetGeoForm();
+  };
+
+  const startEditGeo = (row: GeoRow) => {
+    setEditingGeo(row);
+    setGeoForm({
+      nombre_sucursal: row.nombre_sucursal ?? '',
+      numero_geocerca: row.numero_geocerca ?? 1,
+      activa: !!row.activa,
+      coordinates: '',
+      geocerca: typeof row.geocerca === 'string' ? row.geocerca : '',
+    });
+  };
+
+  const saveGeo = async () => {
+    if (!geoDialogCustomer) return;
+    let geocercaValue: string | null = geoForm.geocerca?.trim() || null;
+    if (geoForm.coordinates && geoForm.coordinates.trim() !== '') {
+      const coords = geoForm.coordinates.split(',').map(c => c.trim());
+      if (coords.length !== 2 || isNaN(parseFloat(coords[0])) || isNaN(parseFloat(coords[1]))) {
+        toast({ title: 'Formato inválido', description: "Use 'latitud, longitud'. Ej: 13.711, -89.223", variant: 'destructive' });
+        return;
+      }
+      const [lat, lon] = coords.map(parseFloat);
+      geocercaValue = circleWkt(lat, lon, 300);
+      await supabase.from('customer').update({ last_known_location: `SRID=4326;POINT(${lon} ${lat})` }).eq('code_customer', geoDialogCustomer.code_customer);
+    }
+    if (!geocercaValue && !editingGeo) {
+      toast({ title: 'Falta geocerca', description: 'Ingrese coordenadas o un WKT.', variant: 'destructive' });
+      return;
+    }
+    const payload: any = {
+      code_customer: geoDialogCustomer.code_customer,
+      nombre_sucursal: geoForm.nombre_sucursal?.trim() || null,
+      numero_geocerca: Number(geoForm.numero_geocerca) || 1,
+      activa: !!geoForm.activa,
+    };
+    if (geocercaValue) payload.geocerca = geocercaValue;
+
+    setGeoSaving(true);
+    const { error } = editingGeo
+      ? await supabase.from('geocerca').update(payload).eq('id_geocerca', editingGeo.id_geocerca)
+      : await supabase.from('geocerca').insert(payload);
+    setGeoSaving(false);
+
+    if (error) {
+      toast({ title: 'Error al guardar', description: error.message, variant: 'destructive' });
+      return;
+    }
+    toast({ title: 'Éxito', description: editingGeo ? 'Geocerca actualizada.' : 'Geocerca creada.' });
+    setEditingGeo(null);
+    resetGeoForm();
+    await loadGeoRows(geoDialogCustomer.code_customer);
+    fetchCustomers(); // refresca foto/geocerca primaria en la tabla
+  };
+
+  const deleteGeo = async (row: GeoRow) => {
+    if (!geoDialogCustomer) return;
+    if (!window.confirm(`¿Eliminar geocerca #${row.numero_geocerca}${row.nombre_sucursal ? ` (${row.nombre_sucursal})` : ''}?`)) return;
+    const { error } = await supabase.from('geocerca').delete().eq('id_geocerca', row.id_geocerca);
+    if (error) toast({ title: 'Error', description: error.message, variant: 'destructive' });
+    else {
+      toast({ title: 'Geocerca eliminada' });
+      if (editingGeo?.id_geocerca === row.id_geocerca) { setEditingGeo(null); resetGeoForm(); }
+      await loadGeoRows(geoDialogCustomer.code_customer);
+      fetchCustomers();
+    }
+  };
 
   /** Controla la apertura y cierre del diálogo, reseteando el estado de edición. */
   const handleOpenDialog = (open: boolean) => {
@@ -1003,6 +1141,9 @@ export default function CustomersPage() {
                   </TableCell>
                   <TableCell>
                     <div className="flex justify-end items-center gap-2">
+                      <Button variant="ghost" size="icon" title="Geocercas" onClick={() => openGeoDialog(customer)}>
+                        <MapPin className="h-4 w-4" />
+                      </Button>
                       <Button variant="ghost" size="icon" onClick={() => handleEdit(customer)}>
                         <Pencil className="h-4 w-4" />
                       </Button>
@@ -1097,6 +1238,94 @@ export default function CustomersPage() {
           Página <strong>{currentPage}</strong> de <strong>{totalPages || 1}</strong>
         </div>
       </CardFooter>
+
+      <Dialog open={!!geoDialogCustomer} onOpenChange={(open) => { if (!open) closeGeoDialog(); }}>
+        <DialogContent className="max-w-3xl max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Geocercas del cliente</DialogTitle>
+            <DialogDescription>
+              {geoDialogCustomer ? `${geoDialogCustomer.customer_name} (${geoDialogCustomer.code_customer})` : ''}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div className="rounded-md border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>#</TableHead>
+                    <TableHead>Sucursal</TableHead>
+                    <TableHead>Activa</TableHead>
+                    <TableHead>Geocerca</TableHead>
+                    <TableHead className="text-right">Acciones</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {geoLoading ? (
+                    <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin inline mr-2" />Cargando...</TableCell></TableRow>
+                  ) : geoRows.length === 0 ? (
+                    <TableRow><TableCell colSpan={5} className="text-center py-6 text-muted-foreground">Este cliente no tiene geocercas.</TableCell></TableRow>
+                  ) : geoRows.map((row) => (
+                    <TableRow key={row.id_geocerca}>
+                      <TableCell>{row.numero_geocerca}</TableCell>
+                      <TableCell>{row.nombre_sucursal || '—'}</TableCell>
+                      <TableCell>{row.activa ? 'Sí' : 'No'}</TableCell>
+                      <TableCell>{row.geocerca ? 'Sí' : 'No'}</TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-2">
+                          <Button variant="ghost" size="icon" onClick={() => startEditGeo(row)} title="Editar"><Pencil className="h-4 w-4" /></Button>
+                          <Button variant="ghost" size="icon" onClick={() => deleteGeo(row)} title="Eliminar"><Trash2 className="h-4 w-4 text-destructive" /></Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+
+            <div className="rounded-md border p-4 space-y-4">
+              <div className="font-medium">{editingGeo ? `Editar geocerca #${editingGeo.numero_geocerca}` : 'Nueva geocerca'}</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-2">
+                  <Label>Nombre sucursal</Label>
+                  <Input value={geoForm.nombre_sucursal} onChange={(e) => setGeoForm(f => ({ ...f, nombre_sucursal: e.target.value }))} placeholder="Ej: Sucursal Centro" />
+                </div>
+                <div className="space-y-2">
+                  <Label>Número</Label>
+                  <Input type="number" min={1} value={geoForm.numero_geocerca} onChange={(e) => setGeoForm(f => ({ ...f, numero_geocerca: Number(e.target.value) }))} />
+                </div>
+                <div className="space-y-2">
+                  <Label>Activa</Label>
+                  <div className="flex items-center h-10">
+                    <Switch checked={geoForm.activa} onCheckedChange={(v) => setGeoForm(f => ({ ...f, activa: v }))} />
+                  </div>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label>Coordenadas (lat, lon)</Label>
+                <Textarea rows={2} value={geoForm.coordinates} onChange={(e) => setGeoForm(f => ({ ...f, coordinates: e.target.value }))} placeholder="Ej: 13.7115, -89.2238" />
+                <p className="text-xs text-muted-foreground">Genera un polígono circular de 300m. Tiene prioridad sobre el WKT manual. Al guardar también actualiza la última ubicación conocida del cliente.</p>
+              </div>
+              <div className="space-y-2">
+                <Label>Geocerca manual (WKT)</Label>
+                <Textarea rows={3} value={geoForm.geocerca} onChange={(e) => setGeoForm(f => ({ ...f, geocerca: e.target.value }))} placeholder="Ej: SRID=4326;POLYGON((...))" />
+                <p className="text-xs text-muted-foreground">Déjelo vacío si usó coordenadas o si no desea cambiar la geometría al editar.</p>
+              </div>
+              <div className="flex justify-end gap-2">
+                {editingGeo && <Button type="button" variant="secondary" onClick={() => { setEditingGeo(null); resetGeoForm(); }}>Cancelar edición</Button>}
+                <Button type="button" onClick={saveGeo} disabled={geoSaving}>
+                  {geoSaving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  {editingGeo ? 'Guardar cambios' : 'Agregar geocerca'}
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={closeGeoDialog}>Cerrar</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   )
 }

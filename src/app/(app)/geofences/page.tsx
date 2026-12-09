@@ -8,388 +8,246 @@ import { z } from "zod"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-  DialogClose
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, DialogClose } from "@/components/ui/dialog"
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { PlusCircle, Pencil, Search, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, RefreshCw, Loader2 } from "lucide-react"
+import { PlusCircle, Pencil, Search, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, RefreshCw, Loader2, Trash2 } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { useToast } from "@/hooks/use-toast"
 import { Input } from "@/components/ui/input"
+import { Switch } from "@/components/ui/switch"
 
-/**
- * @file geofences/page.tsx
- * @description Página para la gestión de geocercas asociadas a clientes.
- * Permite crear y actualizar los datos de geometría de las geocercas, ya sea
- * manualmente con formato WKT o automáticamente a partir de coordenadas.
- */
-
-// Esquema de validación para el formulario de geocerca.
 const geofenceSchema = z.object({
   code_customer: z.string().min(1, { message: "Debe seleccionar un cliente." }),
-  geocerca: z.string().optional(), // Para entrada manual de WKT
-  coordinates: z.string().optional(), // Para entrada de "lat, lon"
-})
+  nombre_sucursal: z.string().optional(),
+  numero_geocerca: z.coerce.number().int().min(1, { message: "Numero invalido." }),
+  activa: z.boolean().default(true),
+  geocerca: z.string().optional(),
+  coordinates: z.string().optional(),
+});
 
-// Tipos de datos para esta página.
-type Customer = {
+type GeocercaRow = {
+  id_geocerca: number;
   code_customer: string;
-  customer_name: string;
-  geocerca: string | null;
-}
+  nombre_sucursal: string | null;
+  numero_geocerca: number;
+  geocerca: any;
+  activa: boolean;
+  customer?: { customer_name: string } | { customer_name: string }[] | null;
+};
 
+type CustomerOption = { code_customer: string; customer_name: string };
 const ITEMS_PER_PAGE = 10;
 
-/**
- * Componente principal de la página de Geocercas.
- */
+function circleWkt(lat: number, lon: number, radiusMeters = 300, points = 32) {
+  const coords: string[] = [];
+  const R = 6371000;
+  for (let i = 0; i <= points; i++) {
+    const angle = (i / points) * 2 * Math.PI;
+    const dLat = (radiusMeters / R) * Math.sin(angle) * (180 / Math.PI);
+    const dLon = (radiusMeters / (R * Math.cos((lat * Math.PI) / 180))) * Math.cos(angle) * (180 / Math.PI);
+    coords.push(`${lon + dLon} ${lat + dLat}`);
+  }
+  return `SRID=4326;POLYGON((${coords.join(', ')}))`;
+}
+
+function getCustomerName(row: GeocercaRow) {
+  const c = row.customer as any;
+  if (!c) return row.code_customer;
+  if (Array.isArray(c)) return c[0]?.customer_name || row.code_customer;
+  return c.customer_name || row.code_customer;
+}
+
 export default function GeofencesPage() {
-  // --- ESTADOS ---
-  const [allCustomers, setAllCustomers] = useState<Customer[]>([]);
-  const [paginatedCustomers, setPaginatedCustomers] = useState<Customer[]>([]);
-  const [isDialogOpen, setIsDialogOpen] = useState(false)
-  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
-  const { toast } = useToast()
-  
-  // --- ESTADOS DE PAGINACIÓN Y BÚSQUEDA ---
+  const [rows, setRows] = useState<GeocercaRow[]>([]);
+  const [allCustomers, setAllCustomers] = useState<CustomerOption[]>([]);
+  const [isDialogOpen, setIsDialogOpen] = useState(false);
+  const [editing, setEditing] = useState<GeocercaRow | null>(null);
+  const { toast } = useToast();
   const [currentPage, setCurrentPage] = useState(1);
-  const [totalCustomers, setTotalCustomers] = useState(0);
+  const [totalRows, setTotalRows] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [isUpdating, setIsUpdating] = useState(false);
 
-  // --- FORMULARIO ---
   const form = useForm<z.infer<typeof geofenceSchema>>({
     resolver: zodResolver(geofenceSchema),
-    defaultValues: {
-      code_customer: "",
-      geocerca: "",
-      coordinates: "",
-    },
-  })
+    defaultValues: { code_customer: "", nombre_sucursal: "", numero_geocerca: 1, activa: true, geocerca: "", coordinates: "" },
+  });
 
-  // --- LÓGICA DE DATOS Y EFECTOS ---
-
-  const fetchCustomers = useCallback(async () => {
+  const fetchRows = useCallback(async () => {
     const from = (currentPage - 1) * ITEMS_PER_PAGE;
     const to = from + ITEMS_PER_PAGE - 1;
-
-    let query = supabase
-      .from('customer')
-      .select('code_customer, customer_name, geocerca', { count: 'exact' });
-
-    if (searchQuery) {
-      query = query.or(`customer_name.ilike.%${searchQuery}%,code_customer.ilike.%${searchQuery}%`);
+    let codeFilter: string[] | null = null;
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim();
+      const { data: custMatches } = await supabase.from('customer').select('code_customer').or(`code_customer.ilike.%${q}%,customer_name.ilike.%${q}%`);
+      codeFilter = (custMatches || []).map((c: any) => c.code_customer);
+      if (codeFilter.length === 0) { setRows([]); setTotalRows(0); return; }
     }
-    
-    query = query.order('customer_name').range(from, to);
-
+    let query = supabase.from('geocerca')
+      .select('id_geocerca, code_customer, nombre_sucursal, numero_geocerca, geocerca, activa, customer(customer_name)', { count: 'exact' });
+    if (codeFilter) query = query.in('code_customer', codeFilter);
+    query = query.order('code_customer').order('numero_geocerca').range(from, to);
     const { data, error, count } = await query;
-    if (error) {
-      toast({
-        title: "Error",
-        description: "No se pudieron cargar los clientes.",
-        variant: "destructive",
-      })
-    } else {
-      setPaginatedCustomers(data as Customer[]);
-      setTotalCustomers(count ?? 0);
-    }
+    if (error) toast({ title: "Error", description: "No se pudieron cargar las geocercas.", variant: "destructive" });
+    else { setRows((data as any[]) || []); setTotalRows(count ?? 0); }
   }, [toast, currentPage, searchQuery]);
-  
+
   const fetchAllCustomersForSelect = useCallback(async () => {
-    const { data, error } = await supabase.from('customer').select('code_customer, customer_name, geocerca').order('customer_name');
-    if (!error && data) {
-      setAllCustomers(data as Customer[]);
-    }
+    const { data } = await supabase.from('customer').select('code_customer, customer_name').order('customer_name');
+    if (data) setAllCustomers(data as CustomerOption[]);
   }, []);
 
+  useEffect(() => { fetchRows(); }, [fetchRows]);
+  useEffect(() => { fetchAllCustomersForSelect(); }, [fetchAllCustomersForSelect]);
+
   useEffect(() => {
-    fetchCustomers();
-  }, [fetchCustomers]);
-  
-  useEffect(() => {
-    fetchAllCustomersForSelect();
-  }, [fetchAllCustomersForSelect]);
-  
-  useEffect(() => {
-    if (editingCustomer) {
+    if (editing) {
       form.reset({
-          code_customer: editingCustomer.code_customer,
-          geocerca: editingCustomer.geocerca ?? '',
-          coordinates: "", // Siempre limpiar este campo al abrir
+        code_customer: editing.code_customer,
+        nombre_sucursal: editing.nombre_sucursal ?? '',
+        numero_geocerca: editing.numero_geocerca ?? 1,
+        activa: editing.activa ?? true,
+        geocerca: typeof editing.geocerca === 'string' ? editing.geocerca : '',
+        coordinates: "",
       });
     } else {
-      form.reset({ code_customer: "", geocerca: "", coordinates: "" });
+      form.reset({ code_customer: "", nombre_sucursal: "", numero_geocerca: 1, activa: true, geocerca: "", coordinates: "" });
     }
-  }, [editingCustomer, form]);
+  }, [editing, form]);
 
-  /**
-   * Gestiona el envío del formulario para guardar o actualizar la geocerca de un cliente.
-   * Prioriza la entrada por coordenadas si se proporciona.
-   * @param values Los datos del formulario validados por Zod.
-   */
   const onSubmit = async (values: z.infer<typeof geofenceSchema>) => {
-    // Opción 1: Regenerar a partir de coordenadas.
+    let geocercaValue: string | null = values.geocerca?.trim() || null;
     if (values.coordinates && values.coordinates.trim() !== '') {
-        const coords = values.coordinates.split(',').map(c => c.trim());
-        if (coords.length !== 2 || isNaN(parseFloat(coords[0])) || isNaN(parseFloat(coords[1]))) {
-            toast({
-                title: "Formato de coordenadas inválido",
-                description: "Use el formato 'latitud, longitud'. Ej: 13.711, -89.223",
-                variant: "destructive",
-            });
-            return;
-        }
-        const [lat, lon] = coords.map(parseFloat);
-        const last_known_location = `POINT(${lon} ${lat})`;
-
-        // Paso 1: Actualizar last_known_location y poner geocerca a null para forzar la regeneración.
-        const { error: updateError } = await supabase
-            .from('customer')
-            .update({ last_known_location, geocerca: null })
-            .eq('code_customer', values.code_customer);
-
-        if (updateError) {
-            toast({
-                title: "Error al actualizar ubicación",
-                description: `No se pudo guardar la nueva ubicación. Error: ${updateError.message}`,
-                variant: "destructive",
-            });
-            return;
-        }
-
-        toast({
-            title: "Ubicación actualizada",
-            description: "La ubicación se guardó. Ahora se generará la nueva geocerca...",
-        });
-
-        // Paso 2: Llamar a la función que genera la geocerca para los clientes que la necesiten.
-        await handleUpdateMissingGeofences(); 
-        
-        fetchCustomers();
-        fetchAllCustomersForSelect();
-        handleCloseDialog();
-        
-    } else { // Opción 2: Guardar manualmente el WKT de la geocerca.
-        const geocercaWKT = values.geocerca ? values.geocerca.trim() : null;
-        const { error } = await supabase
-            .from('customer')
-            .update({ geocerca: geocercaWKT })
-            .eq('code_customer', values.code_customer);
-        
-        if (error) {
-            toast({
-                title: "Error al guardar la geocerca",
-                description: `El formato de la geocerca podría ser inválido. Error: ${error.message}`,
-                variant: "destructive",
-                duration: 9000,
-            })
-        } else {
-            toast({
-                title: "Éxito",
-                description: "Geocerca guardada manualmente.",
-            })
-            fetchCustomers();
-            fetchAllCustomersForSelect();
-            handleCloseDialog();
-        }
+      const coords = values.coordinates.split(',').map(c => c.trim());
+      if (coords.length !== 2 || isNaN(parseFloat(coords[0])) || isNaN(parseFloat(coords[1]))) {
+        toast({ title: "Formato invalido", description: "Use 'latitud, longitud'. Ej: 13.711, -89.223", variant: "destructive" });
+        return;
+      }
+      const [lat, lon] = coords.map(parseFloat);
+      geocercaValue = circleWkt(lat, lon, 300);
+      await supabase.from('customer').update({ last_known_location: `SRID=4326;POINT(${lon} ${lat})` }).eq('code_customer', values.code_customer);
     }
-  }
-  
-  /**
-   * Llama a una función RPC de Supabase para generar geocercas
-   * para todos los clientes que tienen una `last_known_location` pero no una `geocerca`.
-   */
+    if (!geocercaValue && !editing) {
+      toast({ title: "Falta geocerca", description: "Ingrese coordenadas o un WKT.", variant: "destructive" });
+      return;
+    }
+    const payload: any = {
+      code_customer: values.code_customer,
+      nombre_sucursal: values.nombre_sucursal?.trim() || null,
+      numero_geocerca: values.numero_geocerca,
+      activa: values.activa,
+    };
+    if (geocercaValue) payload.geocerca = geocercaValue;
+    const { error } = editing
+      ? await supabase.from('geocerca').update(payload).eq('id_geocerca', editing.id_geocerca)
+      : await supabase.from('geocerca').insert(payload);
+    if (error) toast({ title: "Error al guardar", description: error.message, variant: "destructive" });
+    else { toast({ title: "Exito", description: editing ? "Geocerca actualizada." : "Geocerca creada." }); fetchRows(); handleCloseDialog(); }
+  };
+
   const handleUpdateMissingGeofences = async () => {
     setIsUpdating(true);
     const { data, error } = await supabase.rpc('generate_geofences_from_last_location');
-
     setIsUpdating(false);
-
-    if (error) {
-        toast({
-            title: "Error al actualizar",
-            description: `No se pudieron generar las geocercas faltantes. Error: ${error.message}`,
-            variant: "destructive",
-            duration: 9000
-        });
-    } else {
-        if (data > 0) {
-            toast({
-                title: "Éxito",
-                description: `${data} geocercas fueron generadas a partir de la última ubicación conocida.`,
-            });
-            fetchCustomers(); // Refresca la tabla
-            fetchAllCustomersForSelect(); // Refresca la lista del dropdown
-        } else {
-            toast({
-                title: "Nada que actualizar",
-                description: "No se encontraron clientes con ubicaciones pendientes para generar geocercas.",
-            });
-        }
-    }
+    if (error) toast({ title: "Error al actualizar", description: error.message, variant: "destructive" });
+    else { toast({ title: data > 0 ? "Exito" : "Nada que actualizar", description: data > 0 ? `${data} geocerca(s) generadas.` : "No hay clientes con ubicacion pendiente sin geocerca." }); if (data > 0) fetchRows(); }
   };
 
-  // --- FUNCIONES AUXILIARES DE LA UI ---
-
-  const handleEdit = (customer: Customer) => {
-    setEditingCustomer(customer);
-    setIsDialogOpen(true);
-  }
-  
-  const handleOpenDialog = (open: boolean) => {
-    setIsDialogOpen(open);
-    if (!open) {
-      setEditingCustomer(null);
-    }
+  const handleDelete = async (row: GeocercaRow) => {
+    if (!window.confirm(`Eliminar geocerca #${row.numero_geocerca} de ${getCustomerName(row)}?`)) return;
+    const { error } = await supabase.from('geocerca').delete().eq('id_geocerca', row.id_geocerca);
+    if (error) toast({ title: "Error", description: error.message, variant: "destructive" });
+    else { toast({ title: "Eliminada" }); fetchRows(); }
   };
 
-  const handleCloseDialog = () => {
-    setEditingCustomer(null);
-    form.reset({ code_customer: "", geocerca: "", coordinates: "" });
-    setIsDialogOpen(false);
-  }
-  
-  const totalPages = Math.ceil(totalCustomers / ITEMS_PER_PAGE);
+  const handleEdit = (row: GeocercaRow) => { setEditing(row); setIsDialogOpen(true); };
+  const handleCloseDialog = () => { setEditing(null); form.reset({ code_customer: "", nombre_sucursal: "", numero_geocerca: 1, activa: true, geocerca: "", coordinates: "" }); setIsDialogOpen(false); };
+  const handleOpenDialog = (open: boolean) => { setIsDialogOpen(open); if (!open) setEditing(null); };
 
+  const totalPages = Math.ceil(totalRows / ITEMS_PER_PAGE);
   const getPaginationNumbers = () => {
-    const pages = [];
-    const totalVisiblePages = 5;
-    if (totalPages <= totalVisiblePages) {
-      for (let i = 1; i <= totalPages; i++) {
-        pages.push(i);
-      }
-    } else {
-      if (currentPage <= 3) {
-        pages.push(1, 2, 3, 4, '...', totalPages);
-      } else if (currentPage >= totalPages - 2) {
-        pages.push(1, '...', totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
-      } else {
-        pages.push(1, '...', currentPage - 1, currentPage, currentPage + 1, '...', totalPages);
-      }
-    }
+    const pages: (number | string)[] = [];
+    if (totalPages <= 5) { for (let i = 1; i <= totalPages; i++) pages.push(i); }
+    else if (currentPage <= 3) pages.push(1, 2, 3, 4, '...', totalPages);
+    else if (currentPage >= totalPages - 2) pages.push(1, '...', totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
+    else pages.push(1, '...', currentPage - 1, currentPage, currentPage + 1, '...', totalPages);
     return pages;
   };
 
-  // --- RENDERIZADO DEL COMPONENTE ---
   return (
     <Card className="h-full flex flex-col">
       <CardHeader>
         <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
           <div>
             <CardTitle>Geocercas de Clientes</CardTitle>
-            <CardDescription>Asigne o edite las geocercas de sus clientes.</CardDescription>
+            <CardDescription>Gestione las geocercas/sucursales por cliente (tabla geocerca).</CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button onClick={handleUpdateMissingGeofences} variant="outline" disabled={isUpdating}>
               {isUpdating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
-              Actualizar Faltantes
+              Generar faltantes
             </Button>
             <Dialog open={isDialogOpen} onOpenChange={handleOpenDialog}>
               <DialogTrigger asChild>
-                <Button onClick={() => { setEditingCustomer(null); form.reset(); setIsDialogOpen(true); }}>
-                  <PlusCircle className="mr-2 h-4 w-4" /> Añadir/Editar Geocerca
+                <Button onClick={() => { setEditing(null); form.reset({ code_customer: "", nombre_sucursal: "", numero_geocerca: 1, activa: true, geocerca: "", coordinates: "" }); setIsDialogOpen(true); }}>
+                  <PlusCircle className="mr-2 h-4 w-4" /> Nueva geocerca
                 </Button>
               </DialogTrigger>
               <DialogContent className="max-h-[90vh] overflow-y-auto">
                 <DialogHeader>
-                  <DialogTitle>{editingCustomer ? 'Editar Geocerca' : 'Añadir Nueva Geocerca'}</DialogTitle>
-                  <DialogDescription>
-                    {editingCustomer ? 'Modifique los datos de la geocerca para el cliente.' : 'Seleccione un cliente y añada los datos de su geocerca.'}
-                  </DialogDescription>
+                  <DialogTitle>{editing ? 'Editar geocerca' : 'Nueva geocerca'}</DialogTitle>
+                  <DialogDescription>Un cliente puede tener varias geocercas (sucursales).</DialogDescription>
                 </DialogHeader>
                 <Form {...form}>
                   <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
-                      <FormField
-                        control={form.control}
-                        name="code_customer"
-                        render={({ field }) => (
-                          <FormItem>
-                            <FormLabel>Cliente</FormLabel>
-                            <Select onValueChange={field.onChange} defaultValue={field.value} disabled={!!editingCustomer}>
-                              <FormControl>
-                                <SelectTrigger>
-                                  <SelectValue placeholder="Seleccione un cliente" />
-                                </SelectTrigger>
-                              </FormControl>
-                              <SelectContent>
-                                {allCustomers.map((customer) => (
-                                  <SelectItem key={customer.code_customer} value={customer.code_customer}>
-                                    {customer.customer_name} ({customer.code_customer})
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
-                            <FormMessage />
-                          </FormItem>
-                        )}
-                      />
-                     <FormField
-                        control={form.control}
-                        name="coordinates"
-                        render={({ field }) => (
-                            <FormItem>
-                            <FormLabel>Actualizar desde Coordenadas (lat, lon)</FormLabel>
-                            <FormControl>
-                                <Textarea
-                                placeholder="Ej: 13.7115, -89.2238"
-                                className="resize-y"
-                                rows={2}
-                                {...field}
-                                />
-                            </FormControl>
-                            <FormDescription>
-                                Pegue las coordenadas para generar una geocerca circular de 300m. Esto tendrá prioridad.
-                            </FormDescription>
-                            <FormMessage />
-                            </FormItem>
-                        )}
-                        />
-
-                        <div className="relative">
-                            <div className="absolute inset-0 flex items-center">
-                                <span className="w-full border-t" />
-                            </div>
-                            <div className="relative flex justify-center text-xs uppercase">
-                                <span className="bg-background px-2 text-muted-foreground">
-                                O
-                                </span>
-                            </div>
-                        </div>
-
-                    <FormField
-                      control={form.control}
-                      name="geocerca"
-                      render={({ field }) => (
-                        <FormItem>
-                          <FormLabel>Datos de Geocerca Manual (Formato WKT)</FormLabel>
-                          <FormControl>
-                             <Textarea
-                              placeholder="Ej: POLYGON((long1 lat1, long2 lat2, ...))"
-                              className="resize-y"
-                              rows={5}
-                              {...field}
-                              value={field.value ?? ''}
-                            />
-                          </FormControl>
-                          <FormMessage />
-                        </FormItem>
-                      )}
-                    />
+                    <FormField control={form.control} name="code_customer" render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Cliente</FormLabel>
+                        <Select onValueChange={field.onChange} value={field.value} disabled={!!editing}>
+                          <FormControl><SelectTrigger><SelectValue placeholder="Seleccione un cliente" /></SelectTrigger></FormControl>
+                          <SelectContent>
+                            {allCustomers.map((c) => (<SelectItem key={c.code_customer} value={c.code_customer}>{c.customer_name} ({c.code_customer})</SelectItem>))}
+                          </SelectContent>
+                        </Select>
+                        <FormMessage />
+                      </FormItem>
+                    )} />
+                    <div className="grid grid-cols-2 gap-4">
+                      <FormField control={form.control} name="nombre_sucursal" render={({ field }) => (
+                        <FormItem><FormLabel>Nombre sucursal</FormLabel><FormControl><Input placeholder="Ej: Sucursal Centro" {...field} value={field.value ?? ''} /></FormControl><FormMessage /></FormItem>
+                      )} />
+                      <FormField control={form.control} name="numero_geocerca" render={({ field }) => (
+                        <FormItem><FormLabel>Numero</FormLabel><FormControl><Input type="number" min={1} {...field} /></FormControl><FormMessage /></FormItem>
+                      )} />
+                    </div>
+                    <FormField control={form.control} name="activa" render={({ field }) => (
+                      <FormItem className="flex items-center justify-between rounded border p-3">
+                        <FormLabel className="mb-0">Activa</FormLabel>
+                        <FormControl><Switch checked={field.value} onCheckedChange={field.onChange} /></FormControl>
+                      </FormItem>
+                    )} />
+                    <FormField control={form.control} name="coordinates" render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Generar desde coordenadas (lat, lon)</FormLabel>
+                        <FormControl><Textarea placeholder="Ej: 13.7115, -89.2238" rows={2} {...field} value={field.value ?? ''} /></FormControl>
+                        <FormDescription>Genera un poligono circular de 300m. Tiene prioridad sobre el WKT manual.</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )} />
+                    <div className="relative"><div className="absolute inset-0 flex items-center"><span className="w-full border-t" /></div><div className="relative flex justify-center text-xs uppercase"><span className="bg-background px-2 text-muted-foreground">O</span></div></div>
+                    <FormField control={form.control} name="geocerca" render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>Geocerca manual (WKT)</FormLabel>
+                        <FormControl><Textarea placeholder="Ej: SRID=4326;POLYGON((...))" rows={4} {...field} value={field.value ?? ''} /></FormControl>
+                        <FormDescription>Dejar vacio si uso coordenadas o no desea cambiar la geometria al editar.</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )} />
                     <DialogFooter>
-                      <DialogClose asChild>
-                        <Button type="button" variant="secondary" onClick={handleCloseDialog}>Cancelar</Button>
-                      </DialogClose>
-                      <Button type="submit">Guardar Geocerca</Button>
+                      <DialogClose asChild><Button type="button" variant="secondary" onClick={handleCloseDialog}>Cancelar</Button></DialogClose>
+                      <Button type="submit">Guardar</Button>
                     </DialogFooter>
                   </form>
                 </Form>
@@ -398,16 +256,10 @@ export default function GeofencesPage() {
           </div>
         </div>
         <div className="flex flex-col sm:flex-row flex-wrap items-center gap-2 mt-4">
-            <div className="relative w-full sm:w-auto flex-grow sm:flex-grow-0">
-                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-                <Input
-                    type="search"
-                    placeholder="Buscar por código o nombre..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="pl-8 w-full sm:w-[250px]"
-                />
-            </div>
+          <div className="relative w-full sm:w-auto">
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input type="search" placeholder="Buscar por codigo o nombre..." value={searchQuery} onChange={(e) => { setSearchQuery(e.target.value); setCurrentPage(1); }} className="pl-8 w-full sm:w-[280px]" />
+          </div>
         </div>
       </CardHeader>
       <CardContent className="flex-1 overflow-auto">
@@ -415,100 +267,50 @@ export default function GeofencesPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Código Cliente</TableHead>
-                <TableHead>Nombre Cliente</TableHead>
-                <TableHead>Geocerca Asignada</TableHead>
+                <TableHead>Cliente</TableHead>
+                <TableHead>Sucursal</TableHead>
+                <TableHead>#</TableHead>
+                <TableHead>Activa</TableHead>
+                <TableHead>Geocerca</TableHead>
                 <TableHead className="text-right">Acciones</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {paginatedCustomers.map((customer) => (
-                <TableRow key={customer.code_customer}>
-                  <TableCell className="font-medium">{customer.code_customer}</TableCell>
-                  <TableCell>{customer.customer_name}</TableCell>
-                  <TableCell>
-                    {customer.geocerca 
-                        ? <span className="font-mono text-xs p-1 bg-muted rounded">Sí</span> 
-                        : <span className="text-muted-foreground">No</span>
-                    }
-                  </TableCell>
+              {rows.map((row) => (
+                <TableRow key={row.id_geocerca}>
+                  <TableCell className="font-medium">{getCustomerName(row)} <span className="text-xs text-muted-foreground">({row.code_customer})</span></TableCell>
+                  <TableCell>{row.nombre_sucursal || '—'}</TableCell>
+                  <TableCell>{row.numero_geocerca}</TableCell>
+                  <TableCell>{row.activa ? <span className="font-mono text-xs p-1 bg-muted rounded">Si</span> : <span className="text-muted-foreground">No</span>}</TableCell>
+                  <TableCell>{row.geocerca ? <span className="font-mono text-xs p-1 bg-muted rounded">Si</span> : <span className="text-muted-foreground">No</span>}</TableCell>
                   <TableCell>
                     <div className="flex justify-end items-center gap-2">
-                      <Button variant="ghost" size="icon" onClick={() => handleEdit(customer)}>
-                        <Pencil className="h-4 w-4" />
-                      </Button>
+                      <Button variant="ghost" size="icon" onClick={() => handleEdit(row)}><Pencil className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" onClick={() => handleDelete(row)}><Trash2 className="h-4 w-4 text-destructive" /></Button>
                     </div>
                   </TableCell>
                 </TableRow>
               ))}
+              {rows.length === 0 && (<TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-8">No hay geocercas para mostrar.</TableCell></TableRow>)}
             </TableBody>
           </Table>
         </div>
       </CardContent>
       <CardFooter className="pt-6 flex flex-col sm:flex-row justify-between items-center gap-4">
-        <div className="text-xs text-muted-foreground">
-          Mostrando <strong>{paginatedCustomers.length}</strong> de <strong>{totalCustomers}</strong> clientes.
-        </div>
+        <div className="text-xs text-muted-foreground">Mostrando <strong>{rows.length}</strong> de <strong>{totalRows}</strong> geocercas.</div>
         <div className="flex items-center space-x-2">
-            <Button
-                variant="outline"
-                className="h-8 w-8 p-0"
-                onClick={() => setCurrentPage(1)}
-                disabled={currentPage === 1}
-            >
-                <span className="sr-only">Primera página</span>
-                <ChevronsLeft className="h-4 w-4" />
-            </Button>
-            <Button
-                variant="outline"
-                className="h-8 w-8 p-0"
-                onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-                disabled={currentPage === 1}
-            >
-                <span className="sr-only">Página anterior</span>
-                <ChevronLeft className="h-4 w-4" />
-            </Button>
-            <div className="flex items-center gap-2">
-                {getPaginationNumbers().map((page, index) =>
-                    typeof page === 'number' ? (
-                        <Button
-                            key={index}
-                            variant={currentPage === page ? 'default' : 'outline'}
-                            className="h-8 w-8 p-0"
-                            onClick={() => setCurrentPage(page)}
-                        >
-                            {page}
-                        </Button>
-                    ) : (
-                        <span key={index} className="px-1.5">...</span>
-                    )
-                )}
-            </div>
-            <Button
-                variant="outline"
-                className="h-8 w-8 p-0"
-                onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-                disabled={currentPage === totalPages || totalPages === 0}
-            >
-                <span className="sr-only">Siguiente página</span>
-                <ChevronRight className="h-4 w-4" />
-            </Button>
-            <Button
-                variant="outline"
-                className="h-8 w-8 p-0"
-                onClick={() => setCurrentPage(totalPages)}
-                disabled={currentPage === totalPages || totalPages === 0}
-            >
-                <span className="sr-only">Última página</span>
-                <ChevronsRight className="h-4 w-4" />
-            </Button>
+          <Button variant="outline" className="h-8 w-8 p-0" onClick={() => setCurrentPage(1)} disabled={currentPage === 1}><ChevronsLeft className="h-4 w-4" /></Button>
+          <Button variant="outline" className="h-8 w-8 p-0" onClick={() => setCurrentPage(p => Math.max(p - 1, 1))} disabled={currentPage === 1}><ChevronLeft className="h-4 w-4" /></Button>
+          <div className="flex items-center gap-2">
+            {getPaginationNumbers().map((page, index) => typeof page === 'number'
+              ? <Button key={index} variant={currentPage === page ? 'default' : 'outline'} className="h-8 w-8 p-0" onClick={() => setCurrentPage(page)}>{page}</Button>
+              : <span key={index} className="px-1.5">...</span>)}
+          </div>
+          <Button variant="outline" className="h-8 w-8 p-0" onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))} disabled={currentPage === totalPages || totalPages === 0}><ChevronRight className="h-4 w-4" /></Button>
+          <Button variant="outline" className="h-8 w-8 p-0" onClick={() => setCurrentPage(totalPages)} disabled={currentPage === totalPages || totalPages === 0}><ChevronsRight className="h-4 w-4" /></Button>
         </div>
-        <div className="text-xs text-muted-foreground">
-          Página <strong>{currentPage}</strong> de <strong>{totalPages || 1}</strong>
-        </div>
+        <div className="text-xs text-muted-foreground">Pagina <strong>{currentPage}</strong> de <strong>{totalPages || 1}</strong></div>
       </CardFooter>
     </Card>
-  )
+  );
 }
-
-    
