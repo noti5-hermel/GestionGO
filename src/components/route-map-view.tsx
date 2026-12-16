@@ -66,10 +66,17 @@ type RouteWaypoint = { customer: MapCustomer; centroid: [number, number]; rings:
 
 const ResizeHandler: React.FC<ResizeHandlerProps> = ({ trigger }) => {
   const map = useMap();
+  const tRef = useRef<ReturnType<typeof setTimeout>>();
+
   useEffect(() => {
-    const t = setTimeout(() => map.invalidateSize(), 100);
-    return () => clearTimeout(t);
-  }, [trigger, map]);
+    if(!map) return;
+    if(tRef.current) clearTimeout(tRef.current);
+    tRef.current = setTimeout(()=>{
+       map.invalidateSize();
+      },100);
+     return()=>{
+      if(tRef.current) clearTimeout(tRef.current);};
+     },[map, trigger]);
   return null;
 };
 
