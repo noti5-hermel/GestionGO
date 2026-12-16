@@ -16,3 +16,16 @@ env:
     value: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJidG16Y2Vva2t6ZHVvemd6aG5hIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NTUwOTg1NDAsImV4cCI6MjA3MDY3NDU0MH0.PVr3cVN6xdSS9AzTJhbfAlGE-cVv98zdxsQMKhaM1tA"
   - variable: NEXT_PUBLIC_GOOGLE_MAPS_API_KEY
     value: "AIzaSyBAvEMINNFUzJMElAxgo0W7FeNIfdHiRG8"
+  # Telegram (notificaciones de errores en tiempo de ejecución).
+  # NOTA: si el repositorio es público o compartido, mueve estas dos a Secret Manager:
+  #   firebase apphosting:secrets:set TELEGRAM_BOT_TOKEN
+  #   firebase apphosting:secrets:set TELEGRAM_CHAT_ID
+  # y reemplaza cada `value:` por `secret: TELEGRAM_BOT_TOKEN` / `secret: TELEGRAM_CHAT_ID`.
+  - variable: TELEGRAM_BOT_TOKEN
+    value: "9019775363:AAGM5Zx85Us9vRWGjmm6vPsg6TCuKwtOkoQ"
+  - variable: TELEGRAM_CHAT_ID
+    value: "8916204636"
+  - variable: TELEGRAM_ERRORS_ENABLED
+    value: "true"
+  - variable: TELEGRAM_APP_NAME
+    value: "GestionGO"
