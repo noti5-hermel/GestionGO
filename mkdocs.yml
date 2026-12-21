@@ -1,0 +1,58 @@
+site_name: Manual de Usuario - GestionGo
+site_description: Guía paso a paso del sistema
+theme:
+  name: material
+  language: es
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+  features:
+    - navigation.tabs        # Pestañas arriba
+    - navigation.sections    # Secciones en sidebar
+    - navigation.top         # Botón "volver arriba"
+    - search.suggest
+    - content.code.copy
+    - content.tabs.link
+
+plugins:
+  - search
+  - glightbox:               # Lightbox para imágenes
+      touchNavigation: true
+      loop: false
+
+markdown_extensions:
+  - admonition               # Cuadros de nota/tip/warning
+  - pymdownx.details
+  - pymdownx.superfences
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+
+nav:
+  - Inicio: index.md
+  - Primeros pasos:
+    - Iniciar sesión: login.md
+    - Panel principal: dashboard.md
+    - Roles y permisos: roles-permisos.md
+    - Instalar la app: instalar-app.md
+  - Operación:
+    - Clientes: clientes.md
+    - Geocercas: geocercas.md
+    - Facturación: facturacion.md
+    - Facturación por Despacho: facturacion-por-despacho.md
+    - Despachos: despachos.md
+    - Detalle de despacho: detalle-despacho.md
+    - Generación de Ruta: generacion-ruta.md
+    - Mapa de Rutas: mapa-rutas.md
+    - Mapa en Vivo: mapa-en-vivo.md
+  - Catálogos:
+    - Rutas: rutas.md
+    - Vehículos: vehiculos.md
+    - Configuración: configuracion.md
+  - Administración:
+    - Usuarios: usuarios.md
+    - Roles de Usuario: roles-usuario.md
+  - Ayuda:
+    - Preguntas frecuentes: faq.md

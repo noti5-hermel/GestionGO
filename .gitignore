@@ -49,6 +49,9 @@ next-env.d.ts
 
 .genkit/*
 
+#mkdocs
+site/
+.venv/
 
 # firebase
 firebase-debug.log
