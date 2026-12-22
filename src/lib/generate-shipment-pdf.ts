@@ -2,12 +2,12 @@
 'use client'
 
 import jsPDF from 'jspdf'
-import 'jspdf-autotable'
+import {autoTable} from  'jspdf-autotable'
 
 // Define un tipo extendido para jsPDF si autotable no está en la definición oficial.
-interface jsPDFWithAutoTable extends jsPDF {
+/*interface jsPDFWithAutoTable extends jsPDF {
   autoTable: (options: any) => jsPDF;
-}
+}*/
 
 // Tipo estructural con los campos que consume el PDF, compatible con
 // los datos enriquecidos que generan tanto la página de detalle como las tablas/tarjetas.
@@ -52,7 +52,8 @@ export const generateShipmentPDF = (
   auxiliar: User
 ): { dataUri: string, fileName: string } => {
   // 1. Inicializa el documento PDF.
-  const doc = new jsPDF() as jsPDFWithAutoTable;
+  //const doc = new jsPDF() as jsPDFWithAutoTable;
+  const doc = new jsPDF();
   const pageHeight = doc.internal.pageSize.height;
   let yPos = 20; // Posición vertical inicial en la página.
 
@@ -96,15 +97,25 @@ export const generateShipmentPDF = (
       inv.state ? "Completado" : "Pendiente"
     ]);
 
-    doc.autoTable({
+   /* doc.autoTable({
       head: [tableColumn],
       body: tableRows,
       startY: yPos,
       theme: 'striped',
       headStyles: { fillColor: [3, 166, 166] }, // Color del encabezado
-    });
+    });*/
 
-    yPos = (doc as any).autoTable.previous.finalY + 10;
+    autoTable(doc,{
+      head: [tableColumn],
+      body: tableRows,
+      startY: yPos,
+      theme: 'striped',
+      headStyles: { fillColor: [3, 166, 166] }, // Color del encabezado
+    })
+
+
+const lastTableY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY;
+    yPos = (lastTableY ?? yPos) + 10;
   }
 
 
