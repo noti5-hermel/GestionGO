@@ -20,6 +20,7 @@ import { LogOut } from 'lucide-react'
 import { supabase } from '@/lib/supabase';
 import { useToast } from '@/hooks/use-toast';
 import { InstallButton } from '@/components/ui/install-button';
+import { ErrorBoundary } from '@/components/error-boundary';
 
 // Definir un tipo para la sesión del usuario
 interface UserSession {
@@ -235,7 +236,9 @@ export default function AppLayout({
           </div>
         </header>
         <main className="flex-1 overflow-auto p-4 md:p-6">
-          {children}
+          <ErrorBoundary>
+            {children}
+          </ErrorBoundary>
         </main>
       </SidebarInset>
     </SidebarProvider>

@@ -168,6 +168,7 @@ export default function RouteGenerationPage() {
     foto_ubicacion: c.foto_ubicacion,
     nombre_sucursal: c.nombre_sucursal,
     numero_geocerca: c.numero_geocerca,
+    stopKey: c.stopKey,
   })), [generatedRoute]);
 
   const createStop = (customer: Pick<CustomerSearchResult, "code_customer" | "customer_name">, geocerca: GeocercaRow): CustomerWithGeofence => ({

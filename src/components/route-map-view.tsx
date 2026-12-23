@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MapContainer, TileLayer, Polygon, Polyline, Marker, CircleMarker, Popup, Tooltip, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -27,6 +27,8 @@ export type MapCustomer = {
   orden_visita?: number | null;
   foto_ubicacion?: string | null;
   id_fac_desp?: number;
+  /** Identificador estable de la parada cuando un cliente tiene varias sucursales. */
+  stopKey?: string | null;
 };
 
 export type RouteResolvedPayload = {
@@ -66,10 +68,21 @@ type RouteWaypoint = { customer: MapCustomer; centroid: [number, number]; rings:
 
 const ResizeHandler: React.FC<ResizeHandlerProps> = ({ trigger }) => {
   const map = useMap();
+  const tRef = useRef<ReturnType<typeof setTimeout>>();
+
   useEffect(() => {
-    const t = setTimeout(() => map.invalidateSize(), 100);
-    return () => clearTimeout(t);
-  }, [trigger, map]);
+    if (!map || !map.getContainer()) return;
+    if (tRef.current) clearTimeout(tRef.current);
+    tRef.current = setTimeout(() => {
+      // El mapa pudo desmontarse entre el disparo del timeout y su ejecución.
+      if (!map.getContainer()) return;
+      map.invalidateSize({ animate: false });
+    }, 100);
+    return () => {
+      if (tRef.current) clearTimeout(tRef.current);
+    };
+  }, [map, trigger]);
+
   return null;
 };
 
@@ -130,21 +143,155 @@ const parseGeofenceCentroid = (geofenceData: any): [number, number] | null => {
 
 const BoundsFitter: React.FC<BoundsFitterProps> = ({ points }) => {
   const map = useMap();
+  // La clave ignora el orden: reordenar paradas (optimización de Google) no
+  // cambia el encuadre y no debe mover el mapa mientras los marcadores cambian.
+  const boundsKey = useMemo(
+    () => points.map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).sort().join(';'),
+    [points],
+  );
+
   useEffect(() => {
-    if (points.length === 0) return;
+    if (!map.getContainer() || points.length === 0) return;
     const bounds = L.latLngBounds(points.map(p => L.latLng(p[0], p[1])));
-    map.fitBounds(bounds, { padding: [40, 40] });
-  }, [map, points]);
+    map.fitBounds(bounds, { padding: [40, 40], animate: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [map, boundsKey]);
   return null;
 };
 
-const buildNumberIcon = (number: number, color: string): L.DivIcon =>
-  L.divIcon({
+const iconCache = new Map<string, L.DivIcon>();
+const ICON_CACHE_LIMIT = 400;
+
+/**
+ * Los iconos se cachean por número/color: react-leaflet solo actualiza el
+ * marcador cuando la referencia cambia. Crear un `L.DivIcon` nuevo en cada
+ * render fuerza `Marker.setIcon()` constantemente y puede dejar referencias
+ * DOM huérfanas en Leaflet (`_leaflet_pos`).
+ */
+const buildNumberIcon = (number: number, color: string): L.DivIcon => {
+  const key = `${number}|${color}`;
+  const cached = iconCache.get(key);
+  if (cached) return cached;
+  const icon = L.divIcon({
     html: `<div style="display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:50%;background:${color};color:#fff;font-weight:700;font-size:12px;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,0.4)">${number}</div>`,
     className: '',
     iconSize: [24, 24],
     iconAnchor: [12, 12],
   });
+  if (iconCache.size >= ICON_CACHE_LIMIT) {
+    const oldest = iconCache.keys().next().value;
+    if (oldest !== undefined) iconCache.delete(oldest);
+  }
+  iconCache.set(key, icon);
+  return icon;
+};
+
+const getWaypointKey = (customer: MapCustomer): string => {
+  if (customer.stopKey) return `stop-${customer.stopKey}`;
+  if (customer.id_fac_desp != null) return `inv-${customer.id_fac_desp}`;
+  if (customer.reference_number != null) return `ref-${String(customer.reference_number)}`;
+  const branch =
+    customer.numero_geocerca != null
+      ? `-${customer.numero_geocerca}-${customer.nombre_sucursal ?? ''}`
+      : '';
+  return `cust-${customer.code_customer}${branch}`;
+};
+
+interface WaypointLayerProps {
+  customer: MapCustomer;
+  centroid: [number, number];
+  rings: [number, number][][];
+  index: number;
+  showGeofences: boolean;
+  onOpenPhoto: (url: string) => void;
+}
+
+/**
+ * Marcador + geocerca de una parada. Memoizado y montado con una `key` estable
+ * para que reordenar la ruta no desmonte/remonte capas de Leaflet (origen del
+ * error `Cannot read properties of undefined (reading '_leaflet_pos')`).
+ */
+const WaypointLayer = React.memo<WaypointLayerProps>(
+  ({ customer, centroid, rings, index, showGeofences, onOpenPhoto }) => {
+    const isCompleted = !!customer.state;
+    const color = isCompleted ? '#15803d' : '#dc2626';
+    const icon = buildNumberIcon(index + 1, color);
+    const polygonOptions = useMemo(
+      () => ({ color, weight: 2, fillColor: color, fillOpacity: 0.15 }),
+      [color],
+    );
+
+    return (
+      <>
+        {showGeofences &&
+          rings.map((ring, ringIdx) => (
+            <Polygon key={ringIdx} positions={ring} pathOptions={polygonOptions} />
+          ))}
+        <Marker position={centroid} icon={icon} zIndexOffset={Math.max(0, 1000 - index)}>
+          <Tooltip permanent direction="top" offset={[0, -14]}>
+            <div className="text-xs leading-snug">
+              <strong>{customer.customer_name}</strong>
+              <br />
+              {customer.numero_geocerca != null && (
+                <>
+                  <span>
+                    Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}
+                    {customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}
+                  </span>
+                  <br />
+                </>
+              )}
+              <span>
+                Cód.: {customer.code_customer}
+                {customer.reference_number ? ` — Fact.: ${String(customer.reference_number)}` : ''}
+              </span>
+            </div>
+          </Tooltip>
+          <Popup>
+            <div className="text-sm">
+              {customer.foto_ubicacion && (
+                <button
+                  type="button"
+                  className="block mb-2 cursor-zoom-in p-0 border-0 bg-transparent"
+                  onClick={() => onOpenPhoto(customer.foto_ubicacion!)}
+                >
+                  <img
+                    src={customer.foto_ubicacion}
+                    alt={`Foto sucursal ${customer.customer_name}`}
+                    width={160}
+                    height={120}
+                    className="rounded border object-cover w-[160px] h-[120px]"
+                  />
+                </button>
+              )}
+              <strong>{customer.customer_name}</strong>
+              <br />
+              {customer.numero_geocerca != null && (
+                <>
+                  <span>
+                    Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}
+                    {customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}
+                  </span>
+                  <br />
+                </>
+              )}
+              <span>Código cliente: {customer.code_customer}</span>
+              <br />
+              <span>Factura: {String(customer.reference_number || customer.code_customer)}</span>
+              <br />
+              <span>Visita #{index + 1}</span>
+              <br />
+              <span style={{ color: isCompleted ? '#15803d' : '#dc2626', fontWeight: 600 }}>
+                {isCompleted ? '● Pagado' : '○ Pendiente'}
+              </span>
+            </div>
+          </Popup>
+        </Marker>
+      </>
+    );
+  },
+);
+WaypointLayer.displayName = 'WaypointLayer';
 
 const ROUTE_CACHE_LIMIT = 60;
 
@@ -468,6 +615,18 @@ const RouteMapView: React.FC<RouteMapViewProps> = ({
     return pts;
   }, [displayWaypoints, bodegaLocation]);
 
+  const handleOpenPhoto = useCallback((url: string) => setSelectedImage(url), []);
+
+  const displayWaypointKeys = useMemo(() => {
+    const seen = new Map<string, number>();
+    return displayWaypoints.map(w => {
+      const base = getWaypointKey(w.customer);
+      const count = seen.get(base) ?? 0;
+      seen.set(base, count + 1);
+      return count === 0 ? base : `${base}-dup${count}`;
+    });
+  }, [displayWaypoints]);
+
   const routePositions: [number, number][] = routePath.length > 0 ? routePath : routePoints.map(p => p.centroid);
 
   return (
@@ -526,62 +685,17 @@ const RouteMapView: React.FC<RouteMapViewProps> = ({
         </Marker>
       )}
 
-      {displayWaypoints.map((w, idx) => {
-        const { customer, centroid, rings } = w;
-        const isCompleted = !!customer.state;
-        const color = isCompleted ? '#15803d' : '#dc2626';
-        return (
-          <React.Fragment key={`${customer.code_customer}-${idx}`}>
-            {showGeofences && rings.map((ring, ringIdx) => (
-              <Polygon
-                key={`${customer.code_customer}-ring-${ringIdx}`}
-                positions={ring}
-                pathOptions={{ color, weight: 2, fillColor: color, fillOpacity: 0.15 }}
-              />
-            ))}
-            <Marker
-              position={centroid}
-              icon={buildNumberIcon(idx + 1, color)}
-              zIndexOffset={Math.max(0, 1000 - idx)}
-            >
-              <Tooltip permanent direction="top" offset={[0, -14]}>
-                <div className="text-xs leading-snug">
-                  <strong>{customer.customer_name}</strong><br />
-                  {customer.numero_geocerca != null && <><span>Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}{customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}</span><br /></>}
-                  <span>Cód.: {customer.code_customer}{customer.reference_number ? ` — Fact.: ${String(customer.reference_number)}` : ''}</span>
-                </div>
-              </Tooltip>
-              <Popup>
-                <div className="text-sm">
-                  {customer.foto_ubicacion && (
-                    <button
-                      type="button"
-                      className="block mb-2 cursor-zoom-in p-0 border-0 bg-transparent"
-                      onClick={() => setSelectedImage(customer.foto_ubicacion!)}
-                    >
-                      <img
-                        src={customer.foto_ubicacion}
-                        alt={`Foto sucursal ${customer.customer_name}`}
-                        width={160}
-                        height={120}
-                        className="rounded border object-cover w-[160px] h-[120px]"
-                      />
-                    </button>
-                  )}
-                  <strong>{customer.customer_name}</strong><br />
-                  {customer.numero_geocerca != null && <><span>Sucursal: {customer.nombre_sucursal || `#${customer.numero_geocerca}`}{customer.nombre_sucursal ? ` (#${customer.numero_geocerca})` : ''}</span><br /></>}
-                  <span>Código cliente: {customer.code_customer}</span><br />
-                  <span>Factura: {String(customer.reference_number || customer.code_customer)}</span><br />
-                  <span>Visita #{idx + 1}</span><br />
-                  <span style={{ color: isCompleted ? '#15803d' : '#dc2626', fontWeight: 600 }}>
-                    {isCompleted ? '● Pagado' : '○ Pendiente'}
-                  </span>
-                </div>
-              </Popup>
-            </Marker>
-          </React.Fragment>
-        );
-      })}
+      {displayWaypoints.map((w, idx) => (
+        <WaypointLayer
+          key={displayWaypointKeys[idx]}
+          customer={w.customer}
+          centroid={w.centroid}
+          rings={w.rings}
+          index={idx}
+          showGeofences={showGeofences}
+          onOpenPhoto={handleOpenPhoto}
+        />
+      ))}
 
       {showBodega && (
         <CircleMarker

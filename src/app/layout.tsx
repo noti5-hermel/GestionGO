@@ -2,6 +2,7 @@
 'use client'
 import './globals.css';
 import { Toaster } from "@/components/ui/toaster"
+import { ErrorReporter } from '@/components/error-reporter';
 import { useEffect } from 'react';
 
 export default function RootLayout({
@@ -32,6 +33,7 @@ export default function RootLayout({
       <body className="font-body antialiased">
         {children}
         <Toaster />
+        <ErrorReporter />
       </body>
     </html>
   );
